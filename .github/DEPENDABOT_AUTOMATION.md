@@ -65,9 +65,14 @@ required reviews are respected; do not add a bypass for the App.
 
 ## Security policy and manual review
 
-All known vulnerability severities fail the full pnpm audit and Dependency
-Review. All new resolved versions, including transitives, must be at least **14
-days old**, match their registry SHA-512 integrity, and have a valid npm ECDSA
+A PR fails if it introduces a known vulnerability of any severity. pnpm audit
+runs on both the trusted base and the candidate, and any advisory the base does
+not already have fails the job; Dependency Review applies the same rule to
+changed packages. Advisories already on main are reported as warnings but do not
+block, because otherwise two unrelated advisories would fail every PR that fixes
+only one of them. Dependabot alerts keep tracking them. All new resolved
+versions, including transitives, must be at least **14 days old**, match their
+registry SHA-512 integrity, and have a valid npm ECDSA
 registry signature. Registry URLs must be public npm. Changes in publisher or
 lifecycle scripts, new transitive package names, major/downgraded transitive
 versions, prereleases, aliases, git/URL sources, missing metadata, or changed

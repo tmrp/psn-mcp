@@ -50,9 +50,10 @@ jobs:
       - name: Verify package sources, versions, age, signatures, publishers and scripts
         run: node trusted/.github/scripts/dependency-policy.cjs trusted candidate
 
-      - name: Reject known vulnerabilities at any severity
-        working-directory: candidate
-        run: pnpm audit --audit-level low
+      # Compare against the base: advisories already on main must not block
+      # the PRs that fix them. Any new advisory, at any severity, still fails.
+      - name: Reject newly introduced vulnerabilities at any severity
+        run: node trusted/.github/scripts/audit-diff.cjs trusted candidate
 
       - name: Review newly introduced vulnerabilities
         uses: actions/dependency-review-action@a1d282b36b6f3519aa1f3fc636f609c47dddb294 # v5.0.0
