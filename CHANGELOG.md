@@ -1,5 +1,13 @@
 # psn-mcp
 
+## 0.5.10
+
+### Patch Changes
+
+- [#87](https://github.com/tmrp/psn-mcp/pull/87) [`6de2625`](https://github.com/tmrp/psn-mcp/commit/6de2625c090ae0149b7fba00dc7573d0f6c52c37) Thanks [@dependabot](https://github.com/apps/dependabot)! - Update npm dependencies from Dependabot PR [#87](https://github.com/tmrp/psn-mcp/issues/87).
+
+- [#89](https://github.com/tmrp/psn-mcp/pull/89) [`9615db8`](https://github.com/tmrp/psn-mcp/commit/9615db84d53b8d209ec9a891592e71a644edf8c3) Thanks [@dependabot](https://github.com/apps/dependabot)! - Update npm dependencies from Dependabot PR [#89](https://github.com/tmrp/psn-mcp/issues/89).
+
 ## 0.5.9
 
 ### Patch Changes
