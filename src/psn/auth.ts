@@ -57,19 +57,20 @@ async function exchangeNpssoForCode(npsso: string): Promise<string> {
     redirect: "manual",
   });
 
+  // Read the redirect's parameters rather than searching the URL for "code=":
+  // a rejected token redirects to Sony's sign-in page with `error_code=...`.
   const location = res.headers.get("location");
-  if (!location || !location.includes("code=")) {
-    throw new PsnAuthError(
-      "Failed to obtain an authorization code from the NPSSO token. " +
-        "The token is most likely expired or invalid - fetch a fresh one from " +
-        "https://ca.account.sony.com/api/v1/ssocookie while signed in to PlayStation.",
-    );
-  }
-
-  const code = new URL(location).searchParams.get("code");
+  const query = location
+    ? new URL(location, AUTH_BASE).searchParams
+    : new URLSearchParams();
+  const code = query.get("code");
   if (!code) {
+    const reason = query.get("error_description") ?? query.get("error");
     throw new PsnAuthError(
-      "Authorization redirect did not contain a code parameter.",
+      "Failed to obtain an authorization code from the NPSSO token" +
+        (reason ? ` (PSN reported: ${reason})` : "") +
+        ". The token is most likely expired or invalid - fetch a fresh one from " +
+        "https://ca.account.sony.com/api/v1/ssocookie while signed in to PlayStation.",
     );
   }
   return code;
