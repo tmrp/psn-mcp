@@ -1,5 +1,15 @@
 # psn-mcp
 
+## 0.6.0
+
+### Minor Changes
+
+- [#97](https://github.com/tmrp/psn-mcp/pull/97) [`7e55b0d`](https://github.com/tmrp/psn-mcp/commit/7e55b0d5231c1ec801d68e4954765790a30ec3ab) Thanks [@tmrp](https://github.com/tmrp)! - Add psn_get_friends_presence to report which of a user's friends are online, on which platform, and what they are playing in a single call. Presence is fetched in bulk and profiles are resolved only for the friends returned. Set onlineOnly to false to include offline friends with their last-online dates.
+
+### Patch Changes
+
+- [#98](https://github.com/tmrp/psn-mcp/pull/98) [`dd5bfbf`](https://github.com/tmrp/psn-mcp/commit/dd5bfbf95a7f051b17ff47de83c18454eea03713) Thanks [@tmrp](https://github.com/tmrp)! - Report an expired or invalid NPSSO token with the sign-in guidance and PSN's own reason instead of "Authorization redirect did not contain a code parameter". The check for an authorization code matched the `error_code` parameter Sony adds when it rejects a token.
+
 ## 0.5.12
 
 ### Patch Changes
