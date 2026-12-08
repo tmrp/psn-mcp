@@ -32,8 +32,9 @@ export interface PurchasedGamesOptions {
 const PURCHASED_GAMES_QUERY_HASH =
   "827a423f6a8ddca4107ac01395af2ec0eafd8396fc7fa204aaf9b7ed2eefa168";
 
-/** Account ids per bulk presence request, and how many requests run at once. */
+/** PSN answers HTTP 400 to a bulk presence request for more than 100 accounts. */
 const PRESENCE_BATCH_SIZE = 100;
+/** Bulk presence requests in flight at once. */
 const PRESENCE_BATCH_CONCURRENCY = 4;
 /** In-flight per-account presence lookups when the bulk endpoint falls short. */
 const PRESENCE_LOOKUP_CONCURRENCY = 8;
@@ -159,9 +160,10 @@ export class PsnApi {
    * Presence for many accounts, keyed by account id. Accounts whose presence
    * PSN does not share are absent from the map.
    *
-   * The bulk endpoint is undocumented and its batch limit unknown, so any
-   * account a batch rejects or leaves out is looked up individually: a wrong
-   * batch size costs extra requests instead of losing data.
+   * The bulk endpoint answers with one entry per account, an empty one for
+   * each account it won't report on. It is undocumented, so if it rejects a
+   * batch or returns a short list, the accounts it did not cover are looked up
+   * individually: a change on Sony's side costs requests instead of data.
    */
   async getPresences(
     accountIds: readonly string[],
@@ -172,20 +174,24 @@ export class PsnApi {
       batches.push(accountIds.slice(i, i + PRESENCE_BATCH_SIZE));
     }
 
-    await mapWithConcurrency(
+    const uncovered = await mapWithConcurrency(
       batches,
       PRESENCE_BATCH_CONCURRENCY,
       async (batch) => {
+        let entries: BasicPresence[];
         try {
           const response = await this.getBasicPresences(batch);
-          for (const presence of response?.basicPresences ?? []) {
-            if (presence?.accountId) {
-              presences.set(presence.accountId, presence);
-            }
-          }
+          entries = response?.basicPresences ?? [];
         } catch (error) {
           if (!isAccountSpecificError(error)) throw error;
+          return batch;
         }
+        for (const presence of entries) {
+          if (presence?.accountId) presences.set(presence.accountId, presence);
+        }
+        return entries.length < batch.length
+          ? batch.filter((id) => !presences.has(id))
+          : [];
       },
     );
 
@@ -193,7 +199,7 @@ export class PsnApi {
     // rest instead of repeating the same failure for each remaining account.
     const fatal: unknown[] = [];
     await mapWithConcurrency(
-      accountIds.filter((id) => !presences.has(id)),
+      uncovered.flat(),
       PRESENCE_LOOKUP_CONCURRENCY,
       async (id) => {
         if (fatal.length > 0) return;

@@ -127,7 +127,26 @@ test("getPresences makes no request for an empty list", async () => {
   assert.equal((await noNetwork.getPresences([])).size, 0);
 });
 
-test("getPresences looks up accounts the bulk endpoint leaves out", async () => {
+test("getPresences accepts empty entries for accounts PSN won't report on", async () => {
+  // What PSN returns: one entry per requested account, in order, with `{}`
+  // standing in for an account whose presence it does not share.
+  const paths: string[] = [];
+  const api = apiWithStub((path, options) => {
+    paths.push(path);
+    return {
+      basicPresences: requestedIds(options).map((accountId) =>
+        accountId === "2" ? {} : { accountId, availability: "unavailable" },
+      ),
+    };
+  });
+
+  const presences = await api.getPresences(["1", "2", "3"]);
+
+  assert.deepEqual(paths, [BULK_PRESENCE_PATH]);
+  assert.deepEqual([...presences.keys()], ["1", "3"]);
+});
+
+test("getPresences looks up accounts missing from a short bulk response", async () => {
   const singles: string[] = [];
   const api = apiWithStub((path, options) => {
     if (path === BULK_PRESENCE_PATH) {
