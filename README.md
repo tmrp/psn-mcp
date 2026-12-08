@@ -26,7 +26,7 @@ PlayStation mobile app does and talks directly to Sony's mobile and web APIs.
 ## ✨ Highlights
 
 - 🧑‍🤝‍🧑 **Profiles & friends** — look up any player, resolve friends lists to full profiles
-- 🟢 **Live presence** — see who's online, on which platform, and what they're playing
+- 🟢 **Live presence** — see which friends are online, on which platform, and what they're playing, in one call
 - 🏆 **Trophies** — levels, tiers, per-game progress, earned state, and global rarity
 - ⏱️ **Play history** — PS4/PS5 games with play counts and total durations
 - 🎮 **Purchased library** — digital PS4/PS5 games, including unplayed titles, with artwork and license metadata
@@ -95,28 +95,39 @@ tools start failing with an auth error, run the login flow again.
 
 ## 🧰 Tools
 
-| Tool                      | Description                                                        |
-| ------------------------- | ------------------------------------------------------------------ |
-| `psn_auth_status`         | Whether PSN credentials are configured or login is in progress     |
-| `psn_begin_login`         | Open the browser-based PSN login helper                            |
-| `psn_complete_login`      | Capture and save the NPSSO token from the login helper             |
-| `psn_cancel_login`        | Close the login helper without saving credentials                  |
-| `psn_get_profile`         | Profile for a user: online id, about-me, avatars, PS Plus status   |
-| `psn_search_players`      | Search PSN players by name; returns online ids and account ids     |
-| `psn_get_friends`         | A user's friends list, resolved to profiles                        |
-| `psn_get_presence`        | Online status, current platform, and the game being played         |
-| `psn_get_trophy_summary`  | Trophy level, tier, and total trophy counts                        |
-| `psn_get_trophy_titles`   | Games with trophy progress, most recently played first             |
-| `psn_get_title_trophies`  | Full trophy list defined for a game (names, types, groups)         |
-| `psn_get_earned_trophies` | Which trophies a user earned in a game, with timestamps and rarity |
-| `psn_get_played_games`    | Played PS4/PS5 games with play counts and durations                |
-| `psn_get_purchased_games` | Your digital PS4/PS5 library with artwork and entitlement metadata |
-| `psn_get_store_deals`     | Games on sale, with prices, discounts, and (optional) star ratings |
-| `psn_get_store_product`   | Store product details: price, discount, and community star rating  |
-| `psn_search_store`        | Search the store catalog by name, with current prices              |
+| Tool                       | Description                                                        |
+| -------------------------- | ------------------------------------------------------------------ |
+| `psn_auth_status`          | Whether PSN credentials are configured or login is in progress     |
+| `psn_begin_login`          | Open the browser-based PSN login helper                            |
+| `psn_complete_login`       | Capture and save the NPSSO token from the login helper             |
+| `psn_cancel_login`         | Close the login helper without saving credentials                  |
+| `psn_get_profile`          | Profile for a user: online id, about-me, avatars, PS Plus status   |
+| `psn_search_players`       | Search PSN players by name; returns online ids and account ids     |
+| `psn_get_friends`          | A user's friends list, resolved to profiles                        |
+| `psn_get_presence`         | Online status, current platform, and the game being played         |
+| `psn_get_friends_presence` | Which friends are online, on which platform, and what they play    |
+| `psn_get_trophy_summary`   | Trophy level, tier, and total trophy counts                        |
+| `psn_get_trophy_titles`    | Games with trophy progress, most recently played first             |
+| `psn_get_title_trophies`   | Full trophy list defined for a game (names, types, groups)         |
+| `psn_get_earned_trophies`  | Which trophies a user earned in a game, with timestamps and rarity |
+| `psn_get_played_games`     | Played PS4/PS5 games with play counts and durations                |
+| `psn_get_purchased_games`  | Your digital PS4/PS5 library with artwork and entitlement metadata |
+| `psn_get_store_deals`      | Games on sale, with prices, discounts, and (optional) star ratings |
+| `psn_get_store_product`    | Store product details: price, discount, and community star rating  |
+| `psn_search_store`         | Search the store catalog by name, with current prices              |
 
 Every user-scoped tool accepts `"me"` (the authenticated account), a PSN online
 id (username), or a numeric account id — online ids are resolved automatically.
+
+`psn_get_friends_presence` checks a whole friends list at once and returns only
+the friends who are online, including those signed in to the PlayStation App
+alone. Each entry carries the same presence fields as `psn_get_presence`.
+`checkedCount` is the number of friends examined, `onlineCount` how many were
+online, and `presenceUnavailableCount` how many share no presence with you.
+Up to 500 friends are checked per call; pass the returned `nextOffset` as
+`offset` for longer lists. Set `onlineOnly: false` to return every friend
+checked, online first, with last-online dates. That mode looks up a profile for
+each friend, so pass a smaller `limit`.
 
 `psn_get_purchased_games` accesses only the authenticated account and has no
 `user` parameter. It returns digital library entitlements, including unplayed
@@ -163,8 +174,13 @@ tools they exercise:
 
 > _"Is anyone on my friends list online right now? What are they playing?"_
 
-Calls `psn_get_friends`, then `psn_get_presence` for each friend, and reports
-who is online, on which platform, and in what game.
+Calls `psn_get_friends_presence`, which reports who is online, on which
+platform, and in what game.
+
+> _"Which of my friends haven't been online in over a year?"_
+
+Calls `psn_get_friends_presence` with `onlineOnly: false` and compares each
+friend's `lastOnlineDate`.
 
 > _"Look up the profile for online id `Hakoom`."_
 
