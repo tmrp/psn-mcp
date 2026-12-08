@@ -1,4 +1,5 @@
-import { PsnHttpClient } from "./http.js";
+import { mapWithConcurrency } from "./concurrency.js";
+import { PsnApiError, type PsnHttpClient } from "./http.js";
 import type {
   BasicPresence,
   FriendsResponse,
@@ -30,6 +31,28 @@ export interface PurchasedGamesOptions {
 // https://github.com/achievements-app/psn-api/blob/main/src/graphql/operationHashes.ts
 const PURCHASED_GAMES_QUERY_HASH =
   "827a423f6a8ddca4107ac01395af2ec0eafd8396fc7fa204aaf9b7ed2eefa168";
+
+/** PSN answers HTTP 400 to a bulk presence request for more than 100 accounts. */
+const PRESENCE_BATCH_SIZE = 100;
+/** Bulk presence requests in flight at once. */
+const PRESENCE_BATCH_CONCURRENCY = 4;
+/** In-flight per-account presence lookups when the bulk endpoint falls short. */
+const PRESENCE_LOOKUP_CONCURRENCY = 8;
+
+/**
+ * Whether a failure is specific to the accounts requested (hidden presence, a
+ * rejected batch) rather than one that would fail every request: an expired
+ * session, throttling, a PSN outage, or no network.
+ */
+function isAccountSpecificError(error: unknown): boolean {
+  return (
+    error instanceof PsnApiError &&
+    error.status >= 400 &&
+    error.status < 500 &&
+    error.status !== 401 &&
+    error.status !== 429
+  );
+}
 
 interface PurchasedGamesGraphqlResponse {
   data?: {
@@ -131,6 +154,66 @@ export class PsnApi {
       "/userProfile/v1/internal/users/basicPresences",
       { query: { type: "primary", accountIds: accountIds.join(",") } },
     );
+  }
+
+  /**
+   * Presence for many accounts, keyed by account id. Accounts whose presence
+   * PSN does not share are absent from the map.
+   *
+   * The bulk endpoint answers with one entry per account, an empty one for
+   * each account it won't report on. It is undocumented, so if it rejects a
+   * batch or returns a short list, the accounts it did not cover are looked up
+   * individually: a change on Sony's side costs requests instead of data.
+   */
+  async getPresences(
+    accountIds: readonly string[],
+  ): Promise<Map<string, BasicPresence>> {
+    const presences = new Map<string, BasicPresence>();
+    const batches: string[][] = [];
+    for (let i = 0; i < accountIds.length; i += PRESENCE_BATCH_SIZE) {
+      batches.push(accountIds.slice(i, i + PRESENCE_BATCH_SIZE));
+    }
+
+    const uncovered = await mapWithConcurrency(
+      batches,
+      PRESENCE_BATCH_CONCURRENCY,
+      async (batch) => {
+        let entries: BasicPresence[];
+        try {
+          const response = await this.getBasicPresences(batch);
+          entries = response?.basicPresences ?? [];
+        } catch (error) {
+          if (!isAccountSpecificError(error)) throw error;
+          return batch;
+        }
+        for (const presence of entries) {
+          if (presence?.accountId) presences.set(presence.accountId, presence);
+        }
+        return entries.length < batch.length
+          ? batch.filter((id) => !presences.has(id))
+          : [];
+      },
+    );
+
+    // Once a lookup fails for a reason that affects every request, skip the
+    // rest instead of repeating the same failure for each remaining account.
+    const fatal: unknown[] = [];
+    await mapWithConcurrency(
+      uncovered.flat(),
+      PRESENCE_LOOKUP_CONCURRENCY,
+      async (id) => {
+        if (fatal.length > 0) return;
+        try {
+          const { basicPresence } = await this.getBasicPresence(id);
+          if (basicPresence) presences.set(id, basicPresence);
+        } catch (error) {
+          if (!isAccountSpecificError(error)) fatal.push(error);
+        }
+      },
+    );
+    if (fatal.length > 0) throw fatal[0];
+
+    return presences;
   }
 
   // ---- Trophies ----------------------------------------------------------

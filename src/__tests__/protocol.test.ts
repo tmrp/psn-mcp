@@ -23,6 +23,7 @@ const EXPECTED_TOOLS = [
   "psn_search_players",
   "psn_get_friends",
   "psn_get_presence",
+  "psn_get_friends_presence",
   "psn_get_trophy_summary",
   "psn_get_trophy_titles",
   "psn_get_title_trophies",
@@ -242,6 +243,89 @@ test("purchased-games tool applies defaults, validates inputs, and reports API e
       (error.content as Array<{ text: string }>)[0].text,
       /PSN library unavailable/,
     );
+  } finally {
+    await handle.close();
+  }
+});
+
+test("friends-presence tool defaults to online friends and validates inputs", async () => {
+  const friendsCalls: unknown[][] = [];
+  const profileCalls: string[] = [];
+  const psn = {
+    resolveAccountId: async (user: string) => user,
+    getFriends: async (...args: unknown[]) => {
+      friendsCalls.push(args);
+      return { friends: ["1", "2"], totalItemCount: 2 };
+    },
+    getPresences: async () =>
+      new Map([
+        ["1", { accountId: "1", availability: "unavailable" }],
+        ["2", { accountId: "2", availability: "availableToPlay" }],
+      ]),
+    getProfile: async (id: string) => {
+      profileCalls.push(id);
+      return { onlineId: `Player_${id}` };
+    },
+  } as unknown as PsnApi;
+  const transport = new TestTransport();
+  const handle = serveStdio(() => buildTestServer(psn), { transport });
+  let id = 0;
+  const callTool = async (args: Record<string, unknown>) =>
+    resultOf(
+      await transport.request({
+        jsonrpc: "2.0",
+        id: ++id,
+        method: "tools/call",
+        params: {
+          name: "psn_get_friends_presence",
+          arguments: args,
+          _meta: {
+            [PROTOCOL_VERSION_META_KEY]: "2026-07-28",
+            [CLIENT_INFO_META_KEY]: { name: "presence-test", version: "1.0.0" },
+            [CLIENT_CAPABILITIES_META_KEY]: {},
+          },
+        },
+      } as JSONRPCMessage),
+    );
+
+  try {
+    await transport.started;
+    const result = await callTool({});
+    assert.deepEqual(friendsCalls, [["me", 500, 0]]);
+    assert.deepEqual(profileCalls, ["2"]);
+    assert.deepEqual(
+      JSON.parse((result.content as Array<{ text: string }>)[0].text),
+      {
+        totalItemCount: 2,
+        checkedCount: 2,
+        onlineCount: 1,
+        presenceUnavailableCount: 0,
+        friends: [
+          {
+            accountId: "2",
+            onlineId: "Player_2",
+            availability: "availableToPlay",
+          },
+        ],
+      },
+    );
+
+    await callTool({ onlineOnly: false, limit: 10, offset: 20 });
+    assert.deepEqual(friendsCalls[1], ["me", 10, 20]);
+    assert.deepEqual(profileCalls.slice(1).sort(), ["1", "2"]);
+
+    for (const invalid of [
+      { limit: 0 },
+      { limit: 501 },
+      { limit: 1.5 },
+      { offset: -1 },
+      { onlineOnly: "true" },
+      { user: 123 },
+    ]) {
+      const result = await callTool(invalid);
+      assert.equal(result.isError, true);
+    }
+    assert.equal(friendsCalls.length, 2, "invalid input must not call PSN");
   } finally {
     await handle.close();
   }
