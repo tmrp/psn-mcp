@@ -119,6 +119,42 @@ export interface TrophiesResponse {
   nextOffset?: number;
 }
 
+/** A trophy set's name and its groups: the base game plus one per add-on. */
+export interface TrophyGroupsResponse {
+  trophySetVersion?: string;
+  trophyTitleName: string;
+  trophyTitleDetail?: string;
+  trophyTitleIconUrl?: string;
+  trophyTitlePlatform?: string;
+  definedTrophies?: TrophyCounts;
+  trophyGroups: Array<{
+    trophyGroupId: string;
+    trophyGroupName?: string;
+    trophyGroupDetail?: string;
+    trophyGroupIconUrl?: string;
+    definedTrophies?: TrophyCounts;
+  }>;
+}
+
+/** A trophy set a game maps to, with the user's progress in it. */
+export interface GameTrophyTitle {
+  npServiceName: "trophy" | "trophy2";
+  npCommunicationId: string;
+  trophyTitleName: string;
+  trophyTitleDetail?: string;
+  trophyTitleIconUrl?: string;
+  hasTrophyGroups?: boolean;
+  trophyGroupCount?: number;
+  definedTrophies?: TrophyCounts;
+  progress?: number;
+  earnedTrophies?: TrophyCounts;
+  lastUpdatedDateTime?: string;
+}
+
+export interface GameTrophyTitlesResponse {
+  titles: Array<{ npTitleId: string; trophyTitles: GameTrophyTitle[] }>;
+}
+
 export interface PlayedGame {
   titleId: string;
   name: string;

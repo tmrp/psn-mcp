@@ -28,6 +28,7 @@ const EXPECTED_TOOLS = [
   "psn_get_trophy_titles",
   "psn_get_title_trophies",
   "psn_get_earned_trophies",
+  "psn_get_trophy_progress",
   "psn_get_played_games",
   "psn_get_purchased_games",
   "psn_get_store_deals",
@@ -326,6 +327,163 @@ test("friends-presence tool defaults to online friends and validates inputs", as
       assert.equal(result.isError, true);
     }
     assert.equal(friendsCalls.length, 2, "invalid input must not call PSN");
+  } finally {
+    await handle.close();
+  }
+});
+
+test("trophy-progress tool defaults to unearned trophies and validates inputs", async () => {
+  const calls: unknown[][] = [];
+  const record =
+    (name: string, result: unknown) =>
+    async (...args: unknown[]) => {
+      calls.push([name, ...args]);
+      return result;
+    };
+  const trophyList = (trophies: unknown[]) => ({
+    trophySetVersion: "01.00",
+    hasTrophyGroups: false,
+    trophies,
+    totalItemCount: trophies.length,
+  });
+  const psn = {
+    resolveAccountId: async (user: string) => user,
+    getGameTrophyTitles: record("getGameTrophyTitles", {
+      titles: [
+        {
+          npTitleId: "PPSA00001_00",
+          trophyTitles: [
+            {
+              npServiceName: "trophy2",
+              npCommunicationId: "NPWR00001_00",
+              trophyTitleName: "Example Game",
+            },
+          ],
+        },
+      ],
+    }),
+    getTrophyGroups: record("getTrophyGroups", {
+      trophyTitleName: "Example Game",
+      trophyTitlePlatform: "PS5",
+      trophyGroups: [
+        { trophyGroupId: "default", trophyGroupName: "Example Game" },
+      ],
+    }),
+    getAllTitleTrophies: record(
+      "getAllTitleTrophies",
+      trophyList([
+        {
+          trophyId: 0,
+          trophyType: "bronze",
+          trophyName: "First Steps",
+          trophyGroupId: "default",
+        },
+        {
+          trophyId: 1,
+          trophyType: "gold",
+          trophyName: "The End",
+          trophyGroupId: "default",
+        },
+      ]),
+    ),
+    getAllEarnedTrophies: record(
+      "getAllEarnedTrophies",
+      trophyList([
+        { trophyId: 0, earned: true, earnedDateTime: "2026-11-02T20:00:00Z" },
+        { trophyId: 1, earned: false, trophyEarnedRate: "34.0" },
+      ]),
+    ),
+  } as unknown as PsnApi;
+  const transport = new TestTransport();
+  const handle = serveStdio(() => buildTestServer(psn), { transport });
+  let id = 0;
+  const callTool = async (args: Record<string, unknown>) =>
+    resultOf(
+      await transport.request({
+        jsonrpc: "2.0",
+        id: ++id,
+        method: "tools/call",
+        params: {
+          name: "psn_get_trophy_progress",
+          arguments: args,
+          _meta: {
+            [PROTOCOL_VERSION_META_KEY]: "2026-07-28",
+            [CLIENT_INFO_META_KEY]: { name: "trophy-test", version: "1.0.0" },
+            [CLIENT_CAPABILITIES_META_KEY]: {},
+          },
+        },
+      } as JSONRPCMessage),
+    );
+
+  try {
+    await transport.started;
+    const result = await callTool({ titleId: "PPSA00001_00" });
+    assert.deepEqual(calls, [
+      ["getGameTrophyTitles", "me", ["PPSA00001_00"]],
+      ["getTrophyGroups", "NPWR00001_00", "trophy2"],
+      ["getAllTitleTrophies", "NPWR00001_00", "trophy2", "all"],
+      ["getAllEarnedTrophies", "me", "NPWR00001_00", "trophy2", "all"],
+    ]);
+    assert.deepEqual(
+      JSON.parse((result.content as Array<{ text: string }>)[0].text),
+      {
+        npCommunicationId: "NPWR00001_00",
+        npServiceName: "trophy2",
+        trophyTitleName: "Example Game",
+        trophyTitlePlatform: "PS5",
+        earnedCount: 1,
+        trophyCount: 2,
+        earnedTrophies: { bronze: 1, silver: 0, gold: 0, platinum: 0 },
+        definedTrophies: { bronze: 1, silver: 0, gold: 1, platinum: 0 },
+        trophyGroups: [
+          {
+            trophyGroupId: "default",
+            trophyGroupName: "Example Game",
+            earnedCount: 1,
+            trophyCount: 2,
+          },
+        ],
+        status: "unearned",
+        trophies: [
+          {
+            trophyId: 1,
+            trophyType: "gold",
+            trophyName: "The End",
+            trophyGroupId: "default",
+            earned: false,
+            trophyEarnedRate: "34.0",
+          },
+        ],
+      },
+    );
+
+    calls.length = 0;
+    await callTool({
+      user: "123",
+      npCommunicationId: "NPWR00009_00",
+      npServiceName: "trophy",
+      status: "all",
+      trophyGroupId: "001",
+    });
+    assert.deepEqual(calls, [
+      ["getTrophyGroups", "NPWR00009_00", "trophy"],
+      ["getAllTitleTrophies", "NPWR00009_00", "trophy", "001"],
+      ["getAllEarnedTrophies", "123", "NPWR00009_00", "trophy", "001"],
+    ]);
+
+    calls.length = 0;
+    for (const invalid of [
+      {},
+      { npCommunicationId: "NPWR00001_00" },
+      { titleId: "PPSA00001_00", status: "missing" },
+      { titleId: "PPSA00001_00", npServiceName: "trophy3" },
+      { titleId: 123 },
+      { titleId: "PPSA00001_00", trophyGroupId: 1 },
+    ]) {
+      const result = await callTool(invalid);
+      assert.equal(result.isError, true);
+    }
+    assert.deepEqual(calls, [], "invalid input must not call PSN");
   } finally {
     await handle.close();
   }
