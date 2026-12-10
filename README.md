@@ -27,7 +27,7 @@ PlayStation mobile app does and talks directly to Sony's mobile and web APIs.
 
 - 🧑‍🤝‍🧑 **Profiles & friends** — look up any player, resolve friends lists to full profiles
 - 🟢 **Live presence** — see which friends are online, on which platform, and what they're playing, in one call
-- 🏆 **Trophies** — levels, tiers, per-game progress, earned state, and global rarity
+- 🏆 **Trophies** — levels, tiers, per-game progress, and what's left to earn in a game with names and global rarity, in one call
 - ⏱️ **Play history** — PS4/PS5 games with play counts and total durations
 - 🎮 **Purchased library** — digital PS4/PS5 games, including unplayed titles, with artwork and license metadata
 - 🛒 **Store** — deals, prices, discounts, and review scores, **no PSN account required**
@@ -110,6 +110,7 @@ tools start failing with an auth error, run the login flow again.
 | `psn_get_trophy_titles`    | Games with trophy progress, most recently played first             |
 | `psn_get_title_trophies`   | Full trophy list defined for a game (names, types, groups)         |
 | `psn_get_earned_trophies`  | Which trophies a user earned in a game, with timestamps and rarity |
+| `psn_get_trophy_progress`  | What a user has left to earn in a game, with names and rarity      |
 | `psn_get_played_games`     | Played PS4/PS5 games with play counts and durations                |
 | `psn_get_purchased_games`  | Your digital PS4/PS5 library with artwork and entitlement metadata |
 | `psn_get_store_deals`      | Games on sale, with prices, discounts, and (optional) star ratings |
@@ -161,6 +162,21 @@ still returns with a `playTimeError` explaining why play time is unavailable.
 For PS5 titles pass `npServiceName: "trophy2"`; for PS4 and earlier use
 `"trophy"`. `psn_get_trophy_titles` reports the right value per game.
 
+`psn_get_trophy_progress` answers "what do I have left in this game?" in one
+call. It merges each trophy's name, description, type, and global rarity with
+whether and when the user earned it. Identify the game by `titleId`, as returned
+by `psn_get_played_games`, `psn_get_purchased_games`, and presence, or by
+`npCommunicationId` with `npServiceName`. By default it lists the trophies still
+to earn, most commonly earned first; pass `status: "earned"` for earned trophies,
+newest first, or `status: "all"` for the whole list. `earnedCount`,
+`trophyCount`, the per-type counts, and the per-group counts in `trophyGroups`
+cover every trophy in the requested group, whichever ones are listed. Pass
+`trophyGroupId: "default"` to look at the base game alone, which is what the
+platinum requires. PSN maps a `titleId` to its trophies only once the account
+has played the game. A game with several trophy sets, such as a collection, is
+reported as an error that lists them, so one can be picked by
+`npCommunicationId`.
+
 The three `store` tools browse the public PlayStation Store and need **no PSN
 account**. Set `PSN_STORE_LOCALE` (e.g. `en-gb`, `de-de`, `ja-jp`) to change the
 store region and currency; the default is `en-us`.
@@ -198,9 +214,13 @@ first).
 > _"Which trophies am I still missing in Astro Bot, and how rare are they?"_
 
 Finds the game via `psn_get_trophy_titles` (getting its `npCommunicationId` and
-`npServiceName`), then combines `psn_get_title_trophies` (names and
-descriptions) with `psn_get_earned_trophies` (earned state and global rarity) to
-list the unearned ones, rarest first.
+`npServiceName`), then calls `psn_get_trophy_progress`, which lists the unearned
+trophies with their names, descriptions, and global rarity.
+
+> _"How close am I to the platinum in the game I'm playing right now?"_
+
+Calls `psn_get_presence` for the current game's title id, then
+`psn_get_trophy_progress` with that `titleId` and `trophyGroupId: "default"`.
 
 #### ⏱️ Play history
 

@@ -6,12 +6,13 @@ import {
   completeBrowserLogin,
   hasActiveBrowserLogin,
 } from "./psn/browser-login.js";
-import type { PsnApi } from "./psn/api.js";
+import type { NpServiceName, PsnApi } from "./psn/api.js";
 import { authenticateWithNpsso, type TokenManager } from "./psn/auth.js";
 import { mapWithConcurrency } from "./psn/concurrency.js";
 import { credentialsPath, saveStoredNpsso } from "./psn/credentials.js";
+import { PsnApiError } from "./psn/http.js";
 import { ALL_DEALS_CATEGORY_ID, type PsnStore } from "./psn/store.js";
-import type { BasicPresence } from "./psn/types.js";
+import type { BasicPresence, Trophy, TrophyCounts } from "./psn/types.js";
 
 /**
  * How many friend profiles to resolve at once. The friends endpoint returns
@@ -104,6 +105,200 @@ export async function getFriendsPresence(
         presences.get(profile.accountId) ?? {};
       return { ...profile, ...presence };
     }),
+  };
+}
+
+export interface TrophyProgressOptions {
+  /** A game title id; ignored when `npCommunicationId` names the trophy set. */
+  titleId?: string;
+  npCommunicationId?: string;
+  npServiceName?: NpServiceName;
+  status: "unearned" | "earned" | "all";
+  trophyGroupId: string;
+}
+
+type TrophyProgressApi = Pick<
+  PsnApi,
+  | "resolveAccountId"
+  | "getGameTrophyTitles"
+  | "getTrophyGroups"
+  | "getAllTitleTrophies"
+  | "getAllEarnedTrophies"
+>;
+
+/** How the caller identified the game, checked before any PSN request. */
+function gameReference({
+  titleId,
+  npCommunicationId,
+  npServiceName,
+}: TrophyProgressOptions) {
+  if (npCommunicationId) {
+    if (!npServiceName) {
+      throw new Error(
+        "npServiceName is required with npCommunicationId. " +
+          "psn_get_trophy_titles reports it for each game.",
+      );
+    }
+    return { trophySet: { npCommunicationId, npServiceName } };
+  }
+  if (!titleId) {
+    throw new Error(
+      "Pass a titleId, or an npCommunicationId with its npServiceName.",
+    );
+  }
+  return { titleId };
+}
+
+/** Looks up the single trophy set a game title id maps to for an account. */
+async function trophySetForGame(
+  psn: Pick<PsnApi, "getGameTrophyTitles">,
+  accountId: string,
+  titleId: string,
+) {
+  const response = await psn.getGameTrophyTitles(accountId, [titleId]);
+  const sets = (response.titles ?? []).flatMap(
+    (title) => title.trophyTitles ?? [],
+  );
+  if (sets.length === 0) {
+    throw new Error(
+      `No trophy set found for title id "${titleId}". The game may have no ` +
+        "trophies, or this account may not have played it. " +
+        "psn_get_trophy_titles lists the games an account has trophies in.",
+    );
+  }
+  if (sets.length > 1) {
+    throw new Error(
+      `Title id "${titleId}" has ${sets.length} trophy sets. Call again with ` +
+        "the npCommunicationId and npServiceName of one of them: " +
+        sets
+          .map(
+            (set) =>
+              `${set.trophyTitleName} (${set.npCommunicationId}, ${set.npServiceName})`,
+          )
+          .join("; "),
+    );
+  }
+  return sets[0];
+}
+
+function countByType(trophies: readonly Trophy[]): TrophyCounts {
+  const counts: TrophyCounts = { bronze: 0, silver: 0, gold: 0, platinum: 0 };
+  for (const { trophyType } of trophies) {
+    if (trophyType in counts) counts[trophyType]++;
+  }
+  return counts;
+}
+
+/** Share of players who earned a trophy; -1 when PSN does not report one. */
+function earnedRate(trophy: Trophy): number {
+  const rate = Number.parseFloat(trophy.trophyEarnedRate ?? "");
+  return Number.isNaN(rate) ? -1 : rate;
+}
+
+/**
+ * A user's progress through one game's trophies: each trophy's definition
+ * merged with whether the user earned it, plus counts overall and per group.
+ * The counts cover every trophy in the requested group, whatever `status`
+ * narrows the returned list to.
+ */
+export async function getTrophyProgress(
+  psn: TrophyProgressApi,
+  user: string,
+  options: TrophyProgressOptions,
+) {
+  const game = gameReference(options);
+  const accountId = await psn.resolveAccountId(user);
+  const { npCommunicationId, npServiceName } =
+    game.trophySet ?? (await trophySetForGame(psn, accountId, game.titleId));
+
+  const { status, trophyGroupId } = options;
+  const [title, definitions, states] = await Promise.all([
+    psn.getTrophyGroups(npCommunicationId, npServiceName),
+    psn.getAllTitleTrophies(npCommunicationId, npServiceName, trophyGroupId),
+    psn
+      .getAllEarnedTrophies(
+        accountId,
+        npCommunicationId,
+        npServiceName,
+        trophyGroupId,
+      )
+      .catch((error: unknown) => {
+        // PSN answers 404 when the user has no record in an existing trophy
+        // set. A set that does not exist fails the two requests above instead.
+        if (error instanceof PsnApiError && error.status === 404) return null;
+        throw error;
+      }),
+  ]);
+  if (!states) {
+    throw new Error(
+      `PSN has no trophy record for this user in "${title.trophyTitleName}" ` +
+        `(${npCommunicationId}): they have not played it, or have hidden it ` +
+        "from their trophy list. psn_get_title_trophies lists its trophies.",
+    );
+  }
+
+  const stateById = new Map(states.trophies.map((t) => [t.trophyId, t]));
+  const all = definitions.trophies.map((definition) => {
+    const state = stateById.get(definition.trophyId);
+    // Icon urls are left to psn_get_title_trophies to keep this list compact.
+    const { trophyIconUrl: _, ...trophy } = {
+      ...definition,
+      ...state,
+      earned: state?.earned ?? false,
+    };
+    return trophy;
+  });
+  const earned = all.filter((trophy) => trophy.earned);
+  const unearned = all.filter((trophy) => !trophy.earned);
+
+  const groupNames = new Map(
+    (title.trophyGroups ?? []).map((g) => [g.trophyGroupId, g.trophyGroupName]),
+  );
+  const groups = new Map<
+    string,
+    {
+      trophyGroupId: string;
+      trophyGroupName?: string;
+      earnedCount: number;
+      trophyCount: number;
+    }
+  >();
+  for (const trophy of all) {
+    const id = trophy.trophyGroupId ?? "default";
+    const group = groups.get(id) ?? {
+      trophyGroupId: id,
+      trophyGroupName: groupNames.get(id),
+      earnedCount: 0,
+      trophyCount: 0,
+    };
+    group.trophyCount++;
+    if (trophy.earned) group.earnedCount++;
+    groups.set(id, group);
+  }
+
+  const trophies =
+    status === "all"
+      ? all
+      : status === "earned"
+        ? // Most recently earned first.
+          earned.sort((a, b) =>
+            (b.earnedDateTime ?? "").localeCompare(a.earnedDateTime ?? ""),
+          )
+        : // Most commonly earned first: usually the easiest to get next.
+          unearned.sort((a, b) => earnedRate(b) - earnedRate(a));
+
+  return {
+    npCommunicationId,
+    npServiceName,
+    trophyTitleName: title.trophyTitleName,
+    trophyTitlePlatform: title.trophyTitlePlatform,
+    earnedCount: earned.length,
+    trophyCount: all.length,
+    earnedTrophies: countByType(earned),
+    definedTrophies: countByType(all),
+    trophyGroups: [...groups.values()],
+    status,
+    trophies,
   };
 }
 
@@ -442,8 +637,8 @@ export function registerTools(
       title: "Get a user's earned trophies for a game",
       description:
         "Get which trophies a user has earned in a specific game, including earned " +
-        "timestamps and global rarity. Combine with psn_get_title_trophies for trophy " +
-        "names and descriptions (this endpoint returns ids and earned state).",
+        "timestamps and global rarity. This returns ids and earned state only; " +
+        "psn_get_trophy_progress returns them merged with trophy names and descriptions.",
       inputSchema: z.object({
         user: userParam.default("me"),
         npCommunicationId: z
@@ -473,6 +668,56 @@ export function registerTools(
           offset,
         ),
     ),
+  );
+
+  server.registerTool(
+    "psn_get_trophy_progress",
+    {
+      title: "Get a user's trophy progress in a game",
+      description:
+        "See what a user has and hasn't earned in one game, in one call: every " +
+        "trophy's name, description, type, and global rarity merged with whether " +
+        "and when the user earned it, plus earned and total counts overall and per " +
+        "trophy group. Returns the trophies still to earn by default, most commonly " +
+        "earned first. Identify the game by titleId, or by npCommunicationId with " +
+        "npServiceName. Prefer this over combining psn_get_title_trophies and " +
+        "psn_get_earned_trophies; trophy icons are only in psn_get_title_trophies.",
+      inputSchema: z.object({
+        user: userParam.default("me"),
+        titleId: z
+          .string()
+          .optional()
+          .describe(
+            'Game title id, e.g. "PPSA01325_00", as returned by ' +
+              "psn_get_played_games, psn_get_purchased_games, and presence " +
+              "(npTitleId).",
+          ),
+        npCommunicationId: z
+          .string()
+          .optional()
+          .describe(
+            'Trophy set id, e.g. "NPWR20188_00", from psn_get_trophy_titles. ' +
+              "Use instead of titleId; requires npServiceName.",
+          ),
+        npServiceName: npServiceNameParam.optional(),
+        status: z
+          .enum(["unearned", "earned", "all"])
+          .default("unearned")
+          .describe(
+            "Which trophies to list: unearned (most commonly earned first), " +
+              "earned (most recently earned first), or all (in trophy list order). " +
+              "The counts cover every trophy in the requested group either way.",
+          ),
+        trophyGroupId: z
+          .string()
+          .default("all")
+          .describe(
+            'Trophy group: "all", "default" (the base game, which is what the ' +
+              'platinum requires), or "001", "002"... for add-ons.',
+          ),
+      }),
+    },
+    handle(({ user, ...options }) => getTrophyProgress(psn, user, options)),
   );
 
   server.registerTool(

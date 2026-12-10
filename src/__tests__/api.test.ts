@@ -216,3 +216,111 @@ test("getPresences fails fast on errors that affect every request", async () => 
     `expected at most one wave of lookups, got ${singles}`,
   );
 });
+
+test("getTrophyGroups and getGameTrophyTitles target the right endpoints", async () => {
+  const calls: Array<{ path: string; options?: unknown }> = [];
+  const api = apiWithStub((path, options) => {
+    calls.push({ path, options });
+    return {};
+  });
+
+  await api.getTrophyGroups("NPWR20188_00", "trophy2");
+  await api.getGameTrophyTitles("me", ["PPSA01325_00", "CUSA00572_00"]);
+
+  assert.deepEqual(calls, [
+    {
+      path: "/trophy/v1/npCommunicationIds/NPWR20188_00/trophyGroups",
+      options: { query: { npServiceName: "trophy2" } },
+    },
+    {
+      path: "/trophy/v1/users/me/titles/trophyTitles",
+      options: { query: { npTitleIds: "PPSA01325_00,CUSA00572_00" } },
+    },
+  ]);
+});
+
+/** A trophy list endpoint that serves `total` trophies in pages of `pageSize`. */
+function pagedTrophies(total: number, pageSize: number) {
+  const calls: Array<{ path: string; query: Record<string, unknown> }> = [];
+  const api = apiWithStub((path, options) => {
+    const { query } = options as { query: Record<string, unknown> };
+    calls.push({ path, query });
+    const offset = query.offset as number;
+    const end = Math.min(offset + pageSize, total);
+    return {
+      trophySetVersion: "01.00",
+      hasTrophyGroups: false,
+      trophies: Array.from({ length: end - offset }, (_, i) => ({
+        trophyId: offset + i,
+      })),
+      totalItemCount: total,
+      ...(end < total ? { nextOffset: end } : {}),
+    };
+  });
+  return { api, calls };
+}
+
+test("getAllTitleTrophies and getAllEarnedTrophies read a short list in one request", async () => {
+  const { api, calls } = pagedTrophies(3, 200);
+
+  const defined = await api.getAllTitleTrophies("NPWR20188_00", "trophy2");
+  const earned = await api.getAllEarnedTrophies(
+    "42",
+    "NPWR20188_00",
+    "trophy",
+    "001",
+  );
+
+  assert.deepEqual(defined, {
+    trophySetVersion: "01.00",
+    hasTrophyGroups: false,
+    trophies: [{ trophyId: 0 }, { trophyId: 1 }, { trophyId: 2 }],
+    totalItemCount: 3,
+  });
+  assert.equal(earned.trophies.length, 3);
+  assert.deepEqual(calls, [
+    {
+      path: "/trophy/v1/npCommunicationIds/NPWR20188_00/trophyGroups/all/trophies",
+      query: { npServiceName: "trophy2", limit: 200, offset: 0 },
+    },
+    {
+      path: "/trophy/v1/users/42/npCommunicationIds/NPWR20188_00/trophyGroups/001/trophies",
+      query: { npServiceName: "trophy", limit: 200, offset: 0 },
+    },
+  ]);
+});
+
+test("getAllTitleTrophies follows nextOffset until the list is complete", async () => {
+  const { api, calls } = pagedTrophies(450, 200);
+
+  const result = await api.getAllTitleTrophies("NPWR20188_00", "trophy2");
+
+  assert.deepEqual(
+    calls.map((call) => call.query.offset),
+    [0, 200, 400],
+  );
+  assert.deepEqual(
+    result.trophies.map((trophy) => trophy.trophyId),
+    Array.from({ length: 450 }, (_, i) => i),
+  );
+  assert.equal("nextOffset" in result, false);
+});
+
+test("getAllTitleTrophies stops when nextOffset fails to advance", async () => {
+  let requests = 0;
+  const api = apiWithStub(() => {
+    requests++;
+    return {
+      trophySetVersion: "01.00",
+      hasTrophyGroups: false,
+      trophies: [{ trophyId: requests }],
+      totalItemCount: 99,
+      nextOffset: 1,
+    };
+  });
+
+  const result = await api.getAllTitleTrophies("NPWR20188_00", "trophy2");
+
+  assert.equal(requests, 2);
+  assert.equal(result.trophies.length, 2);
+});

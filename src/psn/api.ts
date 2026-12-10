@@ -3,12 +3,14 @@ import { PsnApiError, type PsnHttpClient } from "./http.js";
 import type {
   BasicPresence,
   FriendsResponse,
+  GameTrophyTitlesResponse,
   PlayedGame,
   PlayedGamesResponse,
   PurchasedGame,
   PurchasedGamesPageInfo,
   PurchasedGamesResponse,
   TrophiesResponse,
+  TrophyGroupsResponse,
   TrophySummary,
   TrophyTitlesResponse,
   UniversalSearchResponse,
@@ -52,6 +54,27 @@ function isAccountSpecificError(error: unknown): boolean {
     error.status !== 401 &&
     error.status !== 429
   );
+}
+
+/** Trophies requested per page when reading a whole trophy list. */
+const TROPHY_PAGE_SIZE = 200;
+
+/** Reads every page of a trophy list by following PSN's `nextOffset`. */
+async function allTrophyPages(
+  fetchPage: (offset: number) => Promise<TrophiesResponse>,
+): Promise<TrophiesResponse> {
+  const { nextOffset: firstNextOffset, ...first } = await fetchPage(0);
+  const trophies = [...(first.trophies ?? [])];
+  let offset = 0;
+  let nextOffset = firstNextOffset;
+  // An offset that does not advance would fetch the same page forever.
+  while (nextOffset !== undefined && nextOffset > offset) {
+    offset = nextOffset;
+    const page = await fetchPage(offset);
+    trophies.push(...(page.trophies ?? []));
+    nextOffset = page.nextOffset;
+  }
+  return { ...first, trophies };
 }
 
 interface PurchasedGamesGraphqlResponse {
@@ -264,6 +287,71 @@ export class PsnApi {
         `/npCommunicationIds/${encodeURIComponent(npCommunicationId)}` +
         `/trophyGroups/${encodeURIComponent(trophyGroupId)}/trophies`,
       { query: { npServiceName, limit, offset } },
+    );
+  }
+
+  /** Every trophy defined for a title, however many pages PSN splits it into. */
+  getAllTitleTrophies(
+    npCommunicationId: string,
+    npServiceName: NpServiceName,
+    trophyGroupId = "all",
+  ): Promise<TrophiesResponse> {
+    return allTrophyPages((offset) =>
+      this.getTitleTrophies(
+        npCommunicationId,
+        npServiceName,
+        trophyGroupId,
+        TROPHY_PAGE_SIZE,
+        offset,
+      ),
+    );
+  }
+
+  /** A user's status for every trophy in a title, across all pages. */
+  getAllEarnedTrophies(
+    accountId: string,
+    npCommunicationId: string,
+    npServiceName: NpServiceName,
+    trophyGroupId = "all",
+  ): Promise<TrophiesResponse> {
+    return allTrophyPages((offset) =>
+      this.getEarnedTrophies(
+        accountId,
+        npCommunicationId,
+        npServiceName,
+        trophyGroupId,
+        TROPHY_PAGE_SIZE,
+        offset,
+      ),
+    );
+  }
+
+  /** A trophy set's name, platform, and groups (base game and add-ons). */
+  getTrophyGroups(
+    npCommunicationId: string,
+    npServiceName: NpServiceName,
+  ): Promise<TrophyGroupsResponse> {
+    return this.http.request<TrophyGroupsResponse>(
+      `/trophy/v1/npCommunicationIds/${encodeURIComponent(npCommunicationId)}` +
+        "/trophyGroups",
+      { query: { npServiceName } },
+    );
+  }
+
+  /**
+   * The trophy sets behind game title ids such as "PPSA01325_00", with the
+   * user's progress in each. A game maps to several sets (a collection) or to
+   * none (the account has not played it, or it has no trophies). PSN takes at
+   * most 5 title ids, answers in its own order, and rejects the whole request
+   * with HTTP 404 if any id belongs to no game.
+   */
+  getGameTrophyTitles(
+    accountId: string,
+    npTitleIds: readonly string[],
+  ): Promise<GameTrophyTitlesResponse> {
+    return this.http.request<GameTrophyTitlesResponse>(
+      `/trophy/v1/users/${encodeURIComponent(accountId)}/titles/trophyTitles`,
+      { query: { npTitleIds: npTitleIds.join(",") } },
     );
   }
 
