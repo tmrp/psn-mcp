@@ -1,5 +1,11 @@
 # psn-mcp
 
+## 0.7.0
+
+### Minor Changes
+
+- [#100](https://github.com/tmrp/psn-mcp/pull/100) [`6027ae7`](https://github.com/tmrp/psn-mcp/commit/6027ae720e6dce82e273df5b50ca17e8bf0037f6) Thanks [@tmrp](https://github.com/tmrp)! - Add psn_get_trophy_progress to report what a user has and hasn't earned in a game in a single call. Each trophy's name, description, type, and global rarity is merged with whether and when the user earned it, alongside earned and total counts overall and per trophy group. The game can be identified by its title id from played games, the purchased library, or presence, as well as by its trophy set id. Unearned trophies are listed by default, most commonly earned first.
+
 ## 0.6.0
 
 ### Minor Changes
