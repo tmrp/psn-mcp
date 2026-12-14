@@ -1,5 +1,11 @@
 # psn-mcp
 
+## 0.7.1
+
+### Patch Changes
+
+- [#102](https://github.com/tmrp/psn-mcp/pull/102) [`1b84a37`](https://github.com/tmrp/psn-mcp/commit/1b84a370f705c6ce95819a6524dac4d4983eceec) Thanks [@dependabot](https://github.com/apps/dependabot)! - Update npm dependencies from Dependabot PR [#102](https://github.com/tmrp/psn-mcp/issues/102).
+
 ## 0.7.0
 
 ### Minor Changes
