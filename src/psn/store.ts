@@ -1,22 +1,34 @@
 /**
  * PlayStation Store catalog access (deals, search, product details).
  *
- * The store's GraphQL API only accepts whitelisted persisted queries, so
- * instead of chasing query hashes this module reads the same data from the
- * server-rendered store pages: every page embeds its Apollo state (products,
- * prices, discounts) and micro-frontend payloads (star ratings) in a
- * __NEXT_DATA__ JSON blob. No authentication is required - this is the
- * public web store.
+ * No authentication is required - this is the public web store, read the two
+ * ways the store's own pages get their data:
+ *
+ * - A product page embeds its Apollo state (name, price, platforms) and
+ *   micro-frontend payloads (star ratings) in a __NEXT_DATA__ JSON blob.
+ * - Category and search pages load their results in the browser from the
+ *   store's GraphQL API, which only runs the queries Sony has whitelisted and
+ *   takes them by the hash of their text.
  */
 
 import { mapWithConcurrency } from "./concurrency.js";
 
 const STORE_BASE = "https://store.playstation.com";
+const STORE_GRAPHQL = "https://web.np.playstation.com/api/graphql/v1/op";
+
+// The hashes store.playstation.com sends for its category grid and search
+// queries, read from the requests its pages make. A hash changes when Sony
+// changes the query; the API then answers "Query <hash> not whitelisted" to a
+// hash it has retired.
+const CATEGORY_GRID_QUERY_HASH =
+  "88c0b9a1273c6d320c51cd73e390924e21ae28bf09f01cde8b84b1034b16cd03";
+const SEARCH_QUERY_HASH =
+  "4df6284f982e57bec70f23c77e2c219dc792eb19af7fb3d3a81767aa3f1958aa";
 
 /** The store's evergreen "All deals" category. */
 export const ALL_DEALS_CATEGORY_ID = "3f772501-f6f8-49b7-abac-874a88ca4897";
 
-const PAGE_SIZE = 24; // fixed by the store's category grid
+const PAGE_SIZE = 24; // what the store's own category grid and search request
 
 export class PsnStoreError extends Error {
   constructor(
@@ -53,7 +65,6 @@ export interface StarRating {
 
 export interface CategoryGridPage {
   categoryId: string;
-  categoryName?: string;
   page: number;
   pageSize: number;
   totalCount?: number;
@@ -81,13 +92,19 @@ interface BatarangPayload {
   cache?: ApolloState;
 }
 
+interface StoreGraphqlResponse<T> {
+  data?: T | null;
+  errors?: Array<{ message?: unknown }> | null;
+  /** How the API reports a query hash it does not accept. */
+  message?: unknown;
+}
+
 export class PsnStore {
   constructor(private readonly locale: string = "en-us") {}
 
   private async fetchNextData(path: string): Promise<{
     apollo: ApolloState;
     pageProps: Record<string, unknown>;
-    title?: string;
   }> {
     const url = `${STORE_BASE}/${this.locale}${path}`;
     const res = await fetch(url, {
@@ -120,12 +137,69 @@ export class PsnStore {
         pageProps?: Record<string, unknown>;
       };
     };
-    const title = html.match(/<title>([^<]*)<\/title>/)?.[1];
     return {
       apollo: data.props?.apolloState ?? {},
       pageProps: data.props?.pageProps ?? {},
-      title,
     };
+  }
+
+  /** Runs one of the store's whitelisted GraphQL queries, named by its hash. */
+  private async query<T>(
+    operationName: string,
+    sha256Hash: string,
+    variables: Record<string, unknown>,
+  ): Promise<T> {
+    const url = new URL(STORE_GRAPHQL);
+    url.searchParams.set("operationName", operationName);
+    url.searchParams.set("variables", JSON.stringify(variables));
+    url.searchParams.set(
+      "extensions",
+      JSON.stringify({ persistedQuery: { version: 1, sha256Hash } }),
+    );
+    const res = await fetch(url, {
+      headers: {
+        Accept: "application/json",
+        // Apollo's CSRF protection also requires a header on bodyless GETs.
+        "apollo-require-preflight": "true",
+        // Region, language, and currency; without it PSN picks them by IP.
+        "X-PSN-Store-Locale-Override": this.locale,
+      },
+      signal: AbortSignal.timeout(30_000),
+    });
+
+    let body: StoreGraphqlResponse<T> | undefined;
+    try {
+      body = (await res.json()) as StoreGraphqlResponse<T>;
+    } catch {
+      // Not JSON; the status alone describes the failure.
+    }
+    // GraphQL reports failures such as an unknown category with HTTP 200.
+    const details = [
+      body?.message,
+      ...(body?.errors ?? []).map((e) => e?.message),
+    ]
+      .filter(
+        (message): message is string =>
+          typeof message === "string" && message.trim().length > 0,
+      )
+      .join("; ");
+    if (!res.ok || details) {
+      throw new PsnStoreError(
+        `PlayStation Store ${operationName} query failed` +
+          (res.ok ? "" : ` with HTTP ${res.status}`) +
+          (details ? `: ${details}` : "") +
+          (details.includes("not whitelisted")
+            ? ". The store has changed this query, so psn-mcp needs updating."
+            : ""),
+        res.ok ? undefined : res.status,
+      );
+    }
+    if (!body?.data) {
+      throw new PsnStoreError(
+        `PlayStation Store ${operationName} query returned no data.`,
+      );
+    }
+    return body.data;
   }
 
   private toStorePrice(value: unknown): StorePrice | undefined {
@@ -281,13 +355,19 @@ export class PsnStore {
     categoryId: string,
     page = 1,
   ): Promise<CategoryGridPage> {
-    const { apollo, title } = await this.fetchNextData(
-      `/category/${encodeURIComponent(categoryId)}/${page}`,
-    );
-
-    const grid = Object.entries(apollo).find(([key]) =>
-      key.startsWith("CategoryGrid:"),
-    )?.[1];
+    const { categoryGridRetrieve: grid } = await this.query<{
+      categoryGridRetrieve?: {
+        products?: ApolloEntity[] | null;
+        pageInfo?: { totalCount?: number } | null;
+      } | null;
+    }>("categoryGridRetrieve", CATEGORY_GRID_QUERY_HASH, {
+      id: categoryId,
+      pageArgs: { size: PAGE_SIZE, offset: (page - 1) * PAGE_SIZE },
+      // The store's own defaults: its sort order, no filters.
+      sortBy: null,
+      filterBy: [],
+      facetOptions: [],
+    });
     if (!grid) {
       throw new PsnStoreError(
         `No category grid found for category ${categoryId} (page ${page}). ` +
@@ -295,26 +375,14 @@ export class PsnStore {
       );
     }
 
-    // The grid lists products as Apollo refs; resolve them in grid order.
-    const refs =
-      (grid.products as Array<{ __ref?: string } | ApolloEntity>) ?? [];
-    const items = refs
-      .map((ref) =>
-        "__ref" in ref && typeof ref.__ref === "string"
-          ? apollo[ref.__ref]
-          : ref,
-      )
-      .filter((p): p is ApolloEntity => Boolean(p && (p as ApolloEntity).id))
-      .map((p) => this.toStoreItem(p));
-
-    const pageInfo = grid.pageInfo as { totalCount?: number } | undefined;
     return {
       categoryId,
-      categoryName: title?.split("|")[0]?.trim(),
       page,
       pageSize: PAGE_SIZE,
-      totalCount: pageInfo?.totalCount,
-      items,
+      totalCount: grid.pageInfo?.totalCount,
+      items: (grid.products ?? [])
+        .filter((product) => Boolean(product?.id))
+        .map((product) => this.toStoreItem(product)),
     };
   }
 
@@ -387,17 +455,22 @@ export class PsnStore {
 
   /** Search the store catalog (games, add-ons, bundles) by name. */
   async search(term: string): Promise<StoreItem[]> {
-    const { apollo } = await this.fetchNextData(
-      `/search/${encodeURIComponent(term)}`,
-    );
-    return Object.entries(apollo)
+    const { universalSearch } = await this.query<{
+      universalSearch?: { results?: ApolloEntity[] | null } | null;
+    }>("getSearchResults", SEARCH_QUERY_HASH, {
+      searchTerm: term,
+      pageSize: PAGE_SIZE,
+      pageOffset: 0,
+      nextCursor: "",
+    });
+    // Results also include concepts: games listed before they have a product
+    // to buy, which carry neither a product id nor a price.
+    return (universalSearch?.results ?? [])
       .filter(
-        ([key, value]) =>
-          key.startsWith("Product:") &&
-          value.__typename === "Product" &&
-          value.name,
+        (result) =>
+          result?.__typename === "Product" && result.id && result.name,
       )
-      .map(([, value]) => this.toStoreItem(value));
+      .map((result) => this.toStoreItem(result));
   }
 
   /**

@@ -293,11 +293,13 @@ src/
     types.ts      PSN API response types
 ```
 
-The store module works differently from the account API: the store's GraphQL
-endpoint only accepts Sony's whitelisted persisted queries, so it instead reads
-the Apollo state and star-rating payloads that the store server-renders into
-every page's `__NEXT_DATA__` blob. This needs no authentication but is
-inherently coupled to the store's page structure.
+The store module needs no authentication and reads the public store the way
+its own pages do. Deals and search come from the store's GraphQL API, which
+only runs Sony's whitelisted queries and takes them by the hash of their text.
+Product details and star ratings come from the Apollo state and micro-frontend
+payloads the store server-renders into each product page's `__NEXT_DATA__`
+blob. Both are coupled to the store: a retired query hash or a changed page
+structure is returned as a tool error.
 
 The purchased library uses the authenticated web GraphQL API's persisted
 `getPurchasedGameList` query. Like the other undocumented endpoints, its query
