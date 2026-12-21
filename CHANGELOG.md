@@ -1,5 +1,17 @@
 # psn-mcp
 
+## 0.8.0
+
+### Minor Changes
+
+- [#106](https://github.com/tmrp/psn-mcp/pull/106) [`54daff9`](https://github.com/tmrp/psn-mcp/commit/54daff9a63878808244ba0f5ac67c57f9d969c48) Thanks [@tmrp](https://github.com/tmrp)! - Add psn_find_game to look a game up by name in a user's play history and trophy list in a single call. Each match carries its title id and the id and service name of each of its trophy sets, along with play time and trophy progress, so a question about one game no longer starts with paging through a list for its id. Matching ignores case, accents, and punctuation; exact names are listed first, then the most recently played.
+
+### Patch Changes
+
+- [#106](https://github.com/tmrp/psn-mcp/pull/106) [`54daff9`](https://github.com/tmrp/psn-mcp/commit/54daff9a63878808244ba0f5ac67c57f9d969c48) Thanks [@tmrp](https://github.com/tmrp)! - Fix looking up the authenticated account's own profile. psn_get_profile failed with HTTP 400 for "me", because PSN's profile endpoint only takes a numeric account id; it now uses the account id carried in the access token, and "me" is the default user as in the other tools. The account's own online id also failed to resolve in every user-scoped tool, because PSN's player search leaves the searching account out of its results; an online id the search does not find is now checked against the authenticated account's own.
+
+- [#106](https://github.com/tmrp/psn-mcp/pull/106) [`54daff9`](https://github.com/tmrp/psn-mcp/commit/54daff9a63878808244ba0f5ac67c57f9d969c48) Thanks [@tmrp](https://github.com/tmrp)! - Fix psn_get_store_deals and psn_search_store, which stopped returning results: the PlayStation Store no longer embeds a category's or a search's results in the page, and loads them in the browser instead. Both tools now read them from the store's GraphQL API, still without a PSN account, and report the store's own reason when a category id or page is not valid. Deals no longer include categoryName, which the page title supplied. psn_get_store_product is unchanged.
+
 ## 0.7.1
 
 ### Patch Changes
