@@ -6,15 +6,25 @@ import {
   completeBrowserLogin,
   hasActiveBrowserLogin,
 } from "./psn/browser-login.js";
-import type { NpServiceName, PsnApi } from "./psn/api.js";
+import {
+  isAccountSpecificError,
+  type NpServiceName,
+  type PsnApi,
+} from "./psn/api.js";
 import { authenticateWithNpsso, type TokenManager } from "./psn/auth.js";
 import { mapWithConcurrency } from "./psn/concurrency.js";
 import { credentialsPath, saveStoredNpsso } from "./psn/credentials.js";
 import { PsnApiError } from "./psn/http.js";
-import { ALL_DEALS_CATEGORY_ID, type PsnStore } from "./psn/store.js";
+import {
+  ALL_DEALS_CATEGORY_ID,
+  toStoreItem,
+  type PsnStore,
+  type StorePrice,
+} from "./psn/store.js";
 import type {
   BasicPresence,
   GameTrophyTitle,
+  PurchasedGame,
   Trophy,
   TrophyCounts,
   TrophyTitle,
@@ -114,11 +124,15 @@ export async function getFriendsPresence(
   };
 }
 
-export interface TrophyProgressOptions {
+/** How a caller names one game: by title id, or by trophy set and service. */
+interface GameReference {
   /** A game title id; ignored when `npCommunicationId` names the trophy set. */
   titleId?: string;
   npCommunicationId?: string;
   npServiceName?: NpServiceName;
+}
+
+export interface TrophyProgressOptions extends GameReference {
   status: "unearned" | "earned" | "all";
   trophyGroupId: string;
 }
@@ -137,7 +151,7 @@ function gameReference({
   titleId,
   npCommunicationId,
   npServiceName,
-}: TrophyProgressOptions) {
+}: GameReference) {
   if (npCommunicationId) {
     if (!npServiceName) {
       throw new Error(
@@ -155,16 +169,22 @@ function gameReference({
   return { titleId };
 }
 
-/** Looks up the single trophy set a game title id maps to for an account. */
+/**
+ * Looks up the single trophy set a game title id maps to. PSN reports it only
+ * for an account that has played the game, so each account is asked in turn
+ * until one has.
+ */
 async function trophySetForGame(
   psn: Pick<PsnApi, "getGameTrophyTitles">,
-  accountId: string,
+  accountIds: readonly string[],
   titleId: string,
 ) {
-  const response = await psn.getGameTrophyTitles(accountId, [titleId]);
-  const sets = (response.titles ?? []).flatMap(
-    (title) => title.trophyTitles ?? [],
-  );
+  let sets: GameTrophyTitle[] = [];
+  for (const accountId of accountIds) {
+    const response = await psn.getGameTrophyTitles(accountId, [titleId]);
+    sets = (response.titles ?? []).flatMap((title) => title.trophyTitles ?? []);
+    if (sets.length > 0) break;
+  }
   if (sets.length === 0) {
     throw new Error(
       `No trophy set found for title id "${titleId}". The game may have no ` +
@@ -196,9 +216,34 @@ function countByType(trophies: readonly Trophy[]): TrophyCounts {
 }
 
 /** Share of players who earned a trophy; -1 when PSN does not report one. */
-function earnedRate(trophy: Trophy): number {
+function earnedRate(trophy: Pick<Trophy, "trophyEarnedRate">): number {
   const rate = Number.parseFloat(trophy.trophyEarnedRate ?? "");
   return Number.isNaN(rate) ? -1 : rate;
+}
+
+/**
+ * A user's earned state for each trophy in a set, or null when PSN has no
+ * record of the user in it. PSN answers 404 for that; a set that does not
+ * exist fails the requests for its name and definitions instead.
+ */
+function earnedStates(
+  psn: Pick<PsnApi, "getAllEarnedTrophies">,
+  accountId: string,
+  npCommunicationId: string,
+  npServiceName: NpServiceName,
+  trophyGroupId: string,
+) {
+  return psn
+    .getAllEarnedTrophies(
+      accountId,
+      npCommunicationId,
+      npServiceName,
+      trophyGroupId,
+    )
+    .catch((error: unknown) => {
+      if (error instanceof PsnApiError && error.status === 404) return null;
+      throw error;
+    });
 }
 
 /**
@@ -215,25 +260,19 @@ export async function getTrophyProgress(
   const game = gameReference(options);
   const accountId = await psn.resolveAccountId(user);
   const { npCommunicationId, npServiceName } =
-    game.trophySet ?? (await trophySetForGame(psn, accountId, game.titleId));
+    game.trophySet ?? (await trophySetForGame(psn, [accountId], game.titleId));
 
   const { status, trophyGroupId } = options;
   const [title, definitions, states] = await Promise.all([
     psn.getTrophyGroups(npCommunicationId, npServiceName),
     psn.getAllTitleTrophies(npCommunicationId, npServiceName, trophyGroupId),
-    psn
-      .getAllEarnedTrophies(
-        accountId,
-        npCommunicationId,
-        npServiceName,
-        trophyGroupId,
-      )
-      .catch((error: unknown) => {
-        // PSN answers 404 when the user has no record in an existing trophy
-        // set. A set that does not exist fails the two requests above instead.
-        if (error instanceof PsnApiError && error.status === 404) return null;
-        throw error;
-      }),
+    earnedStates(
+      psn,
+      accountId,
+      npCommunicationId,
+      npServiceName,
+      trophyGroupId,
+    ),
   ]);
   if (!states) {
     throw new Error(
@@ -308,6 +347,278 @@ export async function getTrophyProgress(
   };
 }
 
+export interface CompareTrophiesOptions extends GameReference {
+  trophyGroupId: string;
+}
+
+/** Whether two resolved user references name one account. */
+async function isSameAccount(
+  psn: Pick<PsnApi, "getOwnAccountId">,
+  accountId: string,
+  otherAccountId: string,
+): Promise<boolean> {
+  if (accountId === otherAccountId) return true;
+  if (accountId !== "me" && otherAccountId !== "me") return false;
+  // "me" and a numeric id are one account when the id is the caller's own.
+  const ownAccountId = await psn.getOwnAccountId();
+  return ownAccountId === (accountId === "me" ? otherAccountId : accountId);
+}
+
+/**
+ * Two users' trophies in one game: the trophies each has earned that the
+ * other has not, most commonly earned first, with each user's earned counts
+ * and how many trophies both or neither have.
+ */
+export async function compareTrophies(
+  psn: TrophyProgressApi & Pick<PsnApi, "getOwnAccountId">,
+  user: string,
+  otherUser: string,
+  options: CompareTrophiesOptions,
+) {
+  const game = gameReference(options);
+  const [accountId, otherAccountId] = await Promise.all([
+    psn.resolveAccountId(user),
+    psn.resolveAccountId(otherUser),
+  ]);
+  if (await isSameAccount(psn, accountId, otherAccountId)) {
+    throw new Error(
+      "user and otherUser are the same account. Pass two different players.",
+    );
+  }
+  const { npCommunicationId, npServiceName } =
+    game.trophySet ??
+    (await trophySetForGame(psn, [accountId, otherAccountId], game.titleId));
+
+  const { trophyGroupId } = options;
+  const [title, definitions, states, otherStates] = await Promise.all([
+    psn.getTrophyGroups(npCommunicationId, npServiceName),
+    psn.getAllTitleTrophies(npCommunicationId, npServiceName, trophyGroupId),
+    earnedStates(
+      psn,
+      accountId,
+      npCommunicationId,
+      npServiceName,
+      trophyGroupId,
+    ),
+    earnedStates(
+      psn,
+      otherAccountId,
+      npCommunicationId,
+      npServiceName,
+      trophyGroupId,
+    ),
+  ]);
+  if (!states || !otherStates) {
+    throw new Error(
+      `PSN has no trophy record for "${states ? otherUser : user}" in ` +
+        `"${title.trophyTitleName}" (${npCommunicationId}): they have not ` +
+        "played this version of the game, or have hidden it from their trophy " +
+        "list. A game's PS4 and PS5 versions have separate trophy sets; " +
+        "psn_find_game lists the ones a user has.",
+    );
+  }
+
+  const earnedById = (trophies: readonly Trophy[]) =>
+    new Map(
+      trophies.filter((t) => t.earned).map((t) => [t.trophyId, t] as const),
+    );
+  const earned = earnedById(states.trophies);
+  const otherEarned = earnedById(otherStates.trophies);
+  const earnedBy = (by: Map<number, Trophy>) =>
+    definitions.trophies.filter((trophy) => by.has(trophy.trophyId));
+  const userTrophies = earnedBy(earned);
+  const otherUserTrophies = earnedBy(otherEarned);
+
+  /** What one user earned and the other did not, most commonly earned first. */
+  const earnedOnlyBy = (
+    trophies: readonly Trophy[],
+    by: Map<number, Trophy>,
+    notBy: Map<number, Trophy>,
+  ) =>
+    trophies
+      .filter((trophy) => !notBy.has(trophy.trophyId))
+      .map((definition) => {
+        // Icon urls are left to psn_get_title_trophies to keep these compact.
+        const {
+          trophyIconUrl: _,
+          earned: __,
+          ...trophy
+        } = { ...definition, ...by.get(definition.trophyId) };
+        return trophy;
+      })
+      .sort((a, b) => earnedRate(b) - earnedRate(a));
+  const earnedByBothCount = userTrophies.filter((trophy) =>
+    otherEarned.has(trophy.trophyId),
+  ).length;
+
+  return {
+    npCommunicationId,
+    npServiceName,
+    trophyTitleName: title.trophyTitleName,
+    trophyTitlePlatform: title.trophyTitlePlatform,
+    trophyCount: definitions.trophies.length,
+    user: {
+      user,
+      earnedCount: userTrophies.length,
+      earnedTrophies: countByType(userTrophies),
+    },
+    otherUser: {
+      user: otherUser,
+      earnedCount: otherUserTrophies.length,
+      earnedTrophies: countByType(otherUserTrophies),
+    },
+    earnedByBothCount,
+    earnedByNeitherCount:
+      definitions.trophies.length -
+      userTrophies.length -
+      otherUserTrophies.length +
+      earnedByBothCount,
+    earnedOnlyByUser: earnedOnlyBy(userTrophies, earned, otherEarned),
+    earnedOnlyByOtherUser: earnedOnlyBy(otherUserTrophies, otherEarned, earned),
+  };
+}
+
+function timestamp(dateTime: string | undefined): number {
+  const time = Date.parse(dateTime ?? "");
+  return Number.isNaN(time) ? 0 : time;
+}
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+/**
+ * The most games read for one look at recent trophies. Each costs a request
+ * for the user's trophies in it, and another for trophy names if any of its
+ * trophies are listed.
+ */
+const RECENT_TROPHY_GAME_LIMIT = 50;
+/** Per-game trophy requests in flight at once. */
+const RECENT_TROPHY_CONCURRENCY = 6;
+
+export interface RecentTrophiesOptions {
+  days: number;
+  limit: number;
+}
+
+type RecentTrophiesApi = Pick<
+  PsnApi,
+  | "resolveAccountId"
+  | "getTrophyTitlesUpdatedSince"
+  | "getAllEarnedTrophies"
+  | "getAllTitleTrophies"
+>;
+
+/**
+ * The trophies a user earned in the last `days` days across their games,
+ * newest first, counted overall and per game.
+ *
+ * PSN has no such list, so it is put together from the games whose trophies
+ * changed in that time: the user's trophies in each, then trophy names for
+ * the games the listed trophies are from. The counts cover every trophy
+ * earned in the games read, whatever `limit` narrows the list to.
+ */
+export async function getRecentTrophies(
+  psn: RecentTrophiesApi,
+  user: string,
+  { days, limit }: RecentTrophiesOptions,
+  now = Date.now(),
+) {
+  const since = now - days * DAY_MS;
+  const accountId = await psn.resolveAccountId(user);
+  const updated = await psn.getTrophyTitlesUpdatedSince(accountId, since);
+  // Most recently updated first, so any games left out are the least recent.
+  const titles = updated.slice(0, RECENT_TROPHY_GAME_LIMIT);
+
+  const earnedByTitle = await mapWithConcurrency(
+    titles,
+    RECENT_TROPHY_CONCURRENCY,
+    async (title) => {
+      try {
+        const { trophies } = await psn.getAllEarnedTrophies(
+          accountId,
+          title.npCommunicationId,
+          title.npServiceName,
+        );
+        return trophies.filter(
+          (trophy) =>
+            trophy.earned && timestamp(trophy.earnedDateTime) >= since,
+        );
+      } catch (error) {
+        // One game PSN will not report on must not hide the others.
+        if (!isAccountSpecificError(error)) throw error;
+        return undefined;
+      }
+    },
+  );
+  const games = titles.flatMap((title, index) => {
+    const earned = earnedByTitle[index];
+    return earned?.length ? [{ title, earned }] : [];
+  });
+  const earned = games
+    .flatMap(({ title, earned }) => earned.map((trophy) => ({ title, trophy })))
+    .sort(
+      (a, b) =>
+        timestamp(b.trophy.earnedDateTime) - timestamp(a.trophy.earnedDateTime),
+    );
+  const listed = earned.slice(0, limit);
+
+  const definitions = new Map(
+    await mapWithConcurrency(
+      [...new Set(listed.map(({ title }) => title))],
+      RECENT_TROPHY_CONCURRENCY,
+      async (title) => {
+        const byId = new Map<number, Trophy>();
+        try {
+          const { trophies } = await psn.getAllTitleTrophies(
+            title.npCommunicationId,
+            title.npServiceName,
+          );
+          for (const trophy of trophies) byId.set(trophy.trophyId, trophy);
+        } catch (error) {
+          // Its trophies are still listed, without names.
+          if (!isAccountSpecificError(error)) throw error;
+        }
+        return [title.npCommunicationId, byId] as const;
+      },
+    ),
+  );
+
+  const gameIds = (title: TrophyTitle) => ({
+    trophyTitleName: title.trophyTitleName,
+    trophyTitlePlatform: title.trophyTitlePlatform,
+    npCommunicationId: title.npCommunicationId,
+    npServiceName: title.npServiceName,
+  });
+  const gamesUnavailable = earnedByTitle.filter(
+    (trophies) => trophies === undefined,
+  ).length;
+  return {
+    since: new Date(since).toISOString(),
+    earnedCount: earned.length,
+    earnedTrophies: countByType(earned.map(({ trophy }) => trophy)),
+    games: games.map(({ title, earned }) => ({
+      ...gameIds(title),
+      earnedCount: earned.length,
+      progress: title.progress,
+    })),
+    trophies: listed.map(({ title, trophy }) => {
+      const definition: Partial<Trophy> =
+        definitions.get(title.npCommunicationId)?.get(trophy.trophyId) ?? {};
+      // Icon urls are left to psn_get_title_trophies to keep this list compact.
+      const {
+        trophyIconUrl: _,
+        earned: __,
+        ...merged
+      } = { ...definition, ...trophy };
+      return { ...merged, ...gameIds(title) };
+    }),
+    truncated: earned.length > limit,
+    gamesChecked: titles.length,
+    ...(updated.length > titles.length
+      ? { gamesNotChecked: updated.length - titles.length }
+      : {}),
+    ...(gamesUnavailable > 0 ? { gamesUnavailable } : {}),
+  };
+}
+
 /**
  * A game name reduced to lowercase words for matching, without accents,
  * trademark signs, or punctuation: "Marvel’s Spider-Man™ 2" becomes
@@ -370,11 +681,6 @@ function bestRank(
   return ranks.length > 0 ? Math.min(...ranks) : undefined;
 }
 
-function timestamp(dateTime: string | undefined): number {
-  const time = Date.parse(dateTime ?? "");
-  return Number.isNaN(time) ? 0 : time;
-}
-
 /** Drops properties PSN did not report, so absent fields stay absent. */
 function withoutUndefined<T extends object>(value: T): T {
   return Object.fromEntries(
@@ -401,12 +707,27 @@ function unavailable(what: string, reason: unknown): string {
   return `${what} unavailable: ${reason instanceof Error ? reason.message : String(reason)}`;
 }
 
+/**
+ * A purchased library entry's store product, with its name where that says
+ * more than the game's, such as an edition.
+ */
+function purchaseSummary(entry: PurchasedGame, gameName: string) {
+  return withoutUndefined({
+    productId: entry.productId,
+    name: entry.name === gameName ? undefined : entry.name,
+    platform: entry.platform,
+    membership: entry.membership ?? undefined,
+  });
+}
+
 export interface FindGamesOptions {
   query: string;
   limit: number;
+  /** Also search the authenticated account's purchased library. */
+  includePurchased?: boolean;
 }
 
-/** A game found by name: play history fields, trophy sets, or both. */
+/** A game found by name: play history fields, trophy sets, purchases, or a mix. */
 export interface FoundGame {
   name: string;
   localizedName?: string;
@@ -418,6 +739,8 @@ export interface FoundGame {
   lastPlayedDateTime?: string;
   /** Absent when PSN would not say which trophy sets the game has. */
   trophySets?: ReturnType<typeof trophySetSummary>[];
+  /** The game's entries in the purchased library, when that was searched. */
+  purchased?: ReturnType<typeof purchaseSummary>[];
 }
 
 export interface FindGamesResult {
@@ -428,9 +751,11 @@ export interface FindGamesResult {
   /** Entries searched in each list; absent for a list that could not be read. */
   playedGamesChecked?: number;
   trophyTitlesChecked?: number;
+  purchasedGamesChecked?: number;
   /** Why a list could not be read, when one could not. */
   playedGamesError?: string;
   trophyTitlesError?: string;
+  purchasedGamesError?: string;
 }
 
 interface GameMatch {
@@ -454,6 +779,8 @@ type FindGamesApi = Pick<
   | "getAllPlayedGames"
   | "getAllTrophyTitles"
   | "getTrophySetsByTitleId"
+  | "getAllPurchasedGames"
+  | "getOwnAccountId"
 >;
 
 /**
@@ -465,11 +792,15 @@ type FindGamesApi = Pick<
  * maps to is listed on its own: a PS3 or Vita game, or one whose play history
  * entry is hidden or named differently. Either list may be private; the other
  * is still searched, and the failure is reported alongside the matches.
+ *
+ * With `includePurchased`, the authenticated account's purchased library is
+ * searched too: a played game gains its library entries, and a game bought
+ * and never started is listed with those alone.
  */
 export async function findGames(
   psn: FindGamesApi,
   user: string,
-  { query, limit }: FindGamesOptions,
+  { query, limit, includePurchased = false }: FindGamesOptions,
 ): Promise<FindGamesResult> {
   const words = normalizeGameName(query);
   if (!words) {
@@ -482,9 +813,20 @@ export async function findGames(
   };
 
   const accountId = await psn.resolveAccountId(user);
-  const [played, trophyTitles] = await Promise.allSettled([
+  if (
+    includePurchased &&
+    accountId !== "me" &&
+    accountId !== (await psn.getOwnAccountId())
+  ) {
+    throw new Error(
+      "includePurchased searches the authenticated account's own purchased " +
+        'library, so it only works with user "me".',
+    );
+  }
+  const [played, trophyTitles, purchased] = await Promise.allSettled([
     psn.getAllPlayedGames(accountId),
     psn.getAllTrophyTitles(accountId),
+    includePurchased ? psn.getAllPurchasedGames() : [],
   ]);
   if (played.status === "rejected" && trophyTitles.status === "rejected") {
     throw played.reason;
@@ -492,10 +834,26 @@ export async function findGames(
   const playedGames = played.status === "fulfilled" ? played.value : [];
   const trophySets =
     trophyTitles.status === "fulfilled" ? trophyTitles.value : [];
+  const purchasedGames =
+    purchased.status === "fulfilled" ? purchased.value : [];
+  // A game bought in two editions has two library entries under one title id.
+  const purchasesByTitleId = new Map<string, PurchasedGame[]>();
+  for (const entry of purchasedGames) {
+    const entries = purchasesByTitleId.get(entry.titleId) ?? [];
+    if (!entries.some((other) => other.productId === entry.productId)) {
+      entries.push(entry);
+    }
+    purchasesByTitleId.set(entry.titleId, entries);
+  }
 
   const playedMatches = playedGames
     .flatMap((game) => {
-      const rank = bestRank([game.name, game.localizedName], wanted);
+      // The library may name a game differently, by its edition for one.
+      const purchases = purchasesByTitleId.get(game.titleId) ?? [];
+      const rank = bestRank(
+        [game.name, game.localizedName, ...purchases.map(({ name }) => name)],
+        wanted,
+      );
       if (rank === undefined) return [];
       const lastActive = timestamp(game.lastPlayedDateTime);
       return [{ rank, lastActive, game }];
@@ -543,6 +901,9 @@ export async function findGames(
         firstPlayedDateTime: game.firstPlayedDateTime,
         lastPlayedDateTime: game.lastPlayedDateTime,
         trophySets: sets?.map(trophySetSummary),
+        purchased: purchasesByTitleId
+          .get(game.titleId)
+          ?.map((entry) => purchaseSummary(entry, game.name)),
       }),
     };
   });
@@ -555,6 +916,27 @@ export async function findGames(
       rank,
       lastActive: timestamp(set.lastUpdatedDateTime),
       game: { name: set.trophyTitleName, trophySets: [trophySetSummary(set)] },
+    });
+  }
+
+  // Bought and never started: the play history has no entry to carry these.
+  const playedTitleIds = new Set(playedGames.map((game) => game.titleId));
+  for (const [titleId, entries] of purchasesByTitleId) {
+    if (playedTitleIds.has(titleId)) continue;
+    const rank = bestRank(
+      entries.map((entry) => entry.name),
+      wanted,
+    );
+    if (rank === undefined) continue;
+    const [{ name }] = entries;
+    matches.push({
+      rank,
+      lastActive: 0,
+      game: {
+        name,
+        titleId,
+        purchased: entries.map((entry) => purchaseSummary(entry, name)),
+      },
     });
   }
 
@@ -573,6 +955,58 @@ export async function findGames(
       : {
           trophyTitlesError: unavailable("Trophy list", trophyTitles.reason),
         }),
+    ...(!includePurchased
+      ? {}
+      : purchased.status === "fulfilled"
+        ? { purchasedGamesChecked: purchasedGames.length }
+        : {
+            purchasedGamesError: unavailable(
+              "Purchased library",
+              purchased.reason,
+            ),
+          }),
+  };
+}
+
+/** Whether the store lists a price as reduced from its base price. */
+function isDiscounted(price: StorePrice | undefined): boolean {
+  if (!price) return false;
+  return (
+    Boolean(price.discountText) ||
+    (price.basePrice !== undefined &&
+      price.discountedPrice !== undefined &&
+      price.basePrice !== price.discountedPrice)
+  );
+}
+
+export interface WishlistOptions {
+  onSaleOnly: boolean;
+}
+
+/**
+ * The authenticated account's store wishlist with current prices, in the
+ * shape the store tools return. The counts cover the whole wishlist, whatever
+ * `onSaleOnly` narrows the list to.
+ */
+export async function getWishlist(
+  psn: Pick<PsnApi, "getWishlist">,
+  { onSaleOnly }: WishlistOptions,
+) {
+  const items = (await psn.getWishlist()).map((item) => {
+    const { productId: id, ...rest } = toStoreItem(item);
+    return withoutUndefined(
+      // A game with no product to buy yet is wishlisted by its concept id,
+      // which is a plain number.
+      /^\d+$/.test(id)
+        ? { conceptId: id, ...rest }
+        : { productId: id, ...rest },
+    );
+  });
+  const onSale = items.filter(({ price }) => isDiscounted(price));
+  return {
+    totalItemCount: items.length,
+    onSaleCount: onSale.length,
+    items: onSaleOnly ? onSale : items,
   };
 }
 
@@ -587,6 +1021,35 @@ const npServiceNameParam = z
   .describe(
     'Trophy service: "trophy2" for PS5/PS VR2 titles, "trophy" for PS4 and earlier. ' +
       "Use the npServiceName reported by psn_find_game or psn_get_trophy_titles.",
+  );
+
+/** How the per-game trophy tools take a game: a title id, or a trophy set. */
+const gameReferenceParams = {
+  titleId: z
+    .string()
+    .optional()
+    .describe(
+      'Game title id, e.g. "PPSA01325_00", as returned by ' +
+        "psn_find_game, psn_get_played_games, psn_get_purchased_games, " +
+        "and presence (npTitleId).",
+    ),
+  npCommunicationId: z
+    .string()
+    .optional()
+    .describe(
+      'Trophy set id, e.g. "NPWR20188_00", from psn_find_game or ' +
+        "psn_get_trophy_titles. Use instead of titleId; requires " +
+        "npServiceName.",
+    ),
+  npServiceName: npServiceNameParam.optional(),
+};
+
+const trophyGroupIdParam = z
+  .string()
+  .default("all")
+  .describe(
+    'Trophy group: "all", "default" (the base game, which is what the ' +
+      'platinum requires), or "001", "002"... for add-ons.',
   );
 
 function jsonResult(data: unknown) {
@@ -840,8 +1303,9 @@ export function registerTools(
         "game up. Matching ignores case, accents, and punctuation, and needs " +
         "every word of the query to appear in the name, so try fewer words if " +
         "nothing matches. Best matches come first, then the most recently played. " +
-        "It finds only games the user has played or has trophies in; " +
-        "psn_search_store searches the whole store catalog.",
+        "It finds only games the user has played or has trophies in, unless " +
+        "includePurchased is set; psn_search_store searches the whole store " +
+        "catalog.",
       inputSchema: z.object({
         user: userParam.default("me"),
         query: z
@@ -855,6 +1319,14 @@ export function registerTools(
           .max(50)
           .default(10)
           .describe("Max games to return."),
+        includePurchased: z
+          .boolean()
+          .default(false)
+          .describe(
+            "Also search your purchased library, which finds games you own " +
+              "and have never started, and adds each match's store productId. " +
+              'Only works for the authenticated account (user "me").',
+          ),
       }),
     },
     handle(({ user, ...options }) => findGames(psn, user, options)),
@@ -992,23 +1464,7 @@ export function registerTools(
         "psn_get_earned_trophies; trophy icons are only in psn_get_title_trophies.",
       inputSchema: z.object({
         user: userParam.default("me"),
-        titleId: z
-          .string()
-          .optional()
-          .describe(
-            'Game title id, e.g. "PPSA01325_00", as returned by ' +
-              "psn_find_game, psn_get_played_games, psn_get_purchased_games, " +
-              "and presence (npTitleId).",
-          ),
-        npCommunicationId: z
-          .string()
-          .optional()
-          .describe(
-            'Trophy set id, e.g. "NPWR20188_00", from psn_find_game or ' +
-              "psn_get_trophy_titles. Use instead of titleId; requires " +
-              "npServiceName.",
-          ),
-        npServiceName: npServiceNameParam.optional(),
+        ...gameReferenceParams,
         status: z
           .enum(["unearned", "earned", "all"])
           .default("unearned")
@@ -1017,16 +1473,77 @@ export function registerTools(
               "earned (most recently earned first), or all (in trophy list order). " +
               "The counts cover every trophy in the requested group either way.",
           ),
-        trophyGroupId: z
-          .string()
-          .default("all")
-          .describe(
-            'Trophy group: "all", "default" (the base game, which is what the ' +
-              'platinum requires), or "001", "002"... for add-ons.',
-          ),
+        trophyGroupId: trophyGroupIdParam,
       }),
     },
     handle(({ user, ...options }) => getTrophyProgress(psn, user, options)),
+  );
+
+  server.registerTool(
+    "psn_get_recent_trophies",
+    {
+      title: "Get a user's recently earned trophies",
+      description:
+        "List the trophies a user earned in the last few days across all their " +
+        "games, newest first, in one call: each trophy's name, description, " +
+        "type, and global rarity with when it was earned and in which game, " +
+        "plus how many were earned in that time overall, by type, and per " +
+        "game. Prefer this over going through psn_get_trophy_titles and " +
+        "psn_get_earned_trophies game by game. It reads the 50 most recently " +
+        "active games at most; gamesNotChecked reports any it left out, which " +
+        "a smaller days value avoids.",
+      inputSchema: z.object({
+        user: userParam.default("me"),
+        days: z
+          .number()
+          .int()
+          .min(1)
+          .max(365)
+          .default(7)
+          .describe("How many days back to look."),
+        limit: z
+          .number()
+          .int()
+          .min(1)
+          .max(100)
+          .default(25)
+          .describe(
+            "Max trophies to list. The counts cover every trophy earned in " +
+              "that time either way.",
+          ),
+      }),
+    },
+    handle(({ user, ...options }) => getRecentTrophies(psn, user, options)),
+  );
+
+  server.registerTool(
+    "psn_compare_trophies",
+    {
+      title: "Compare two users' trophies in a game",
+      description:
+        "Compare two users' trophies in one game, in one call: the trophies " +
+        "each has earned that the other has not, with names, descriptions, " +
+        "types, global rarity, and when they were earned, most commonly earned " +
+        "first, plus each user's earned counts and how many trophies both or " +
+        "neither have. Identify the game by titleId, or by npCommunicationId " +
+        "with npServiceName. Both users need a trophy record in that trophy " +
+        "set, and a game's PS4 and PS5 versions have separate sets; the other " +
+        "user's trophies must also be visible to you.",
+      inputSchema: z.object({
+        user: userParam.default("me"),
+        otherUser: z
+          .string()
+          .describe(
+            "The PSN user to compare with: an online id (username) or a " +
+              "numeric account id.",
+          ),
+        ...gameReferenceParams,
+        trophyGroupId: trophyGroupIdParam,
+      }),
+    },
+    handle(({ user, otherUser, ...options }) =>
+      compareTrophies(psn, user, otherUser, options),
+    ),
   );
 
   server.registerTool(
@@ -1107,6 +1624,32 @@ export function registerTools(
     handle((options) => psn.getPurchasedGames(options)),
   );
 
+  server.registerTool(
+    "psn_get_wishlist",
+    {
+      title: "Get wishlist",
+      description:
+        "List the authenticated account's PlayStation Store wishlist with " +
+        "current prices: each item's name, product id, platforms, base price, " +
+        "sale price, and discount. Set onSaleOnly to list only the items " +
+        "discounted right now; totalItemCount and onSaleCount cover the whole " +
+        "wishlist either way. A price with serviceBranding, such as PS_PLUS, " +
+        "is for members of that service. Only your own account is supported. " +
+        "Prices and text are in the account's own store region and language, " +
+        "whatever PSN_STORE_LOCALE is set to. Pass an item's productId to " +
+        "psn_get_store_product for its star rating; that tool looks in the " +
+        "PSN_STORE_LOCALE region, where a product from another region may not " +
+        "be found.",
+      inputSchema: z.object({
+        onSaleOnly: z
+          .boolean()
+          .default(false)
+          .describe("Return only the items that are discounted right now."),
+      }),
+    },
+    handle((options) => getWishlist(psn, options)),
+  );
+
   // ---- PlayStation Store (no PSN account required) -----------------------
 
   server.registerTool(
@@ -1151,9 +1694,12 @@ export function registerTools(
       title: "Get PlayStation Store product",
       description:
         "Get a store product's details: current price, discount, platforms, and " +
-        "community star rating with rating count and distribution. Product ids look " +
-        'like "UP0006-PPSA27360_00-26STANDARDBUNDLE" and come from psn_get_store_deals ' +
-        "or psn_search_store.",
+        "community star rating with rating count and distribution. price is what " +
+        "buying the product costs; subscriptionOffer, when present, is what a " +
+        "subscription such as PlayStation Plus offers instead, for example the " +
+        "game included in its catalog. Product ids look like " +
+        '"UP0006-PPSA27360_00-26STANDARDBUNDLE" and come from psn_get_store_deals, ' +
+        "psn_search_store, or psn_get_wishlist.",
       inputSchema: z.object({
         productId: z.string().describe("PlayStation Store product id."),
       }),

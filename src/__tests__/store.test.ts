@@ -498,3 +498,140 @@ test("getDeals enriches items with star ratings and tolerates rating failures", 
   assert.equal(deals.items[1].productId, "NO-RATING");
   assert.equal(deals.items[1].starRating, undefined);
 });
+
+/** A product page whose price lives on the call-to-action entities given. */
+function productPageWithCtas(productId: string, ctas: Record<string, object>) {
+  const cache = {
+    ...Object.fromEntries(
+      Object.entries(ctas).map(([key, price]) => [
+        key,
+        { __typename: "GameCTA", price },
+      ]),
+    ),
+  };
+  return storePage({
+    props: {
+      apolloState: {
+        [`Product:${productId}:en-us`]: {
+          __typename: "Product",
+          id: productId,
+          name: "Example Game",
+        },
+      },
+      pageProps: {
+        batarangs: {
+          cta: {
+            text: `<script type="application/json">${JSON.stringify({ cache })}</script>`,
+          },
+        },
+      },
+    },
+  });
+}
+
+const CATALOG_OFFER = {
+  basePrice: "$59.99",
+  discountedPrice: "Included",
+  displayDiscountText: "Included",
+  serviceBranding: ["PS_PLUS"],
+  isFree: true,
+  isTiedToSubscription: true,
+};
+const PURCHASE_PRICE = {
+  basePrice: "$59.99",
+  discountedPrice: "$59.99",
+  displayDiscountText: null,
+  serviceBranding: ["NONE"],
+  isFree: false,
+  isTiedToSubscription: false,
+};
+
+test("getProduct reports what buying a game costs when a subscription offer is listed first", async () => {
+  const productId = "UP0000-PPSA00000_00-EXAMPLE";
+  globalThis.fetch = async () =>
+    productPageWithCtas(productId, {
+      [`GameCTA:UPSELL_PS_PLUS_GAME_CATALOG:ADD_TO_CART:${productId}-U002:SUB001`]:
+        CATALOG_OFFER,
+      [`GameCTA:ADD_TO_CART:ADD_TO_CART:${productId}-U002:OUTRIGHT`]:
+        PURCHASE_PRICE,
+    });
+
+  const product = await new PsnStore("en-us").getProduct(productId);
+
+  assert.deepEqual(product.price, {
+    basePrice: "$59.99",
+    discountedPrice: "$59.99",
+    discountText: undefined,
+    isFree: false,
+    isTiedToSubscription: false,
+  });
+  assert.deepEqual(product.subscriptionOffer, {
+    basePrice: "$59.99",
+    discountedPrice: "Included",
+    discountText: "Included",
+    isFree: true,
+    isTiedToSubscription: true,
+    serviceBranding: ["PS_PLUS"],
+  });
+});
+
+test("getProduct reports no subscription offer for a product without one", async () => {
+  const productId = "UP0000-PPSA00000_00-EXAMPLE";
+  globalThis.fetch = async () =>
+    productPageWithCtas(productId, {
+      [`GameCTA:ADD_TO_CART:ADD_TO_CART:${productId}-U002:OUTRIGHT`]:
+        PURCHASE_PRICE,
+    });
+
+  const product = await new PsnStore("en-us").getProduct(productId);
+
+  assert.equal(product.price?.discountedPrice, "$59.99");
+  assert.equal("subscriptionOffer" in product, false);
+});
+
+test("getProduct reports a subscription's price as the price when the page lists no other", async () => {
+  const productId = "UP0000-PPSA00000_00-EXAMPLE";
+  globalThis.fetch = async () =>
+    productPageWithCtas(productId, {
+      [`GameCTA:UPSELL_PS_PLUS_GAME_CATALOG:ADD_TO_CART:${productId}-U002:SUB001`]:
+        CATALOG_OFFER,
+    });
+
+  const product = await new PsnStore("en-us").getProduct(productId);
+
+  assert.equal(product.price?.discountedPrice, "Included");
+  assert.equal(product.price?.isTiedToSubscription, true);
+  assert.equal("subscriptionOffer" in product, false);
+});
+
+test("a store price names the service it depends on, and none when open to everyone", async () => {
+  const membersPrice = {
+    basePrice: "$14.99",
+    discountedPrice: "$7.49",
+    discountText: "-50%",
+    isFree: false,
+    isTiedToSubscription: false,
+    serviceBranding: ["PS_PLUS"],
+  };
+  globalThis.fetch = async () =>
+    Response.json({
+      data: {
+        categoryGridRetrieve: {
+          products: [
+            { ...productEntity, id: "MEMBERS", price: membersPrice },
+            {
+              ...productEntity,
+              id: "EVERYONE",
+              price: { ...membersPrice, serviceBranding: ["NONE"] },
+            },
+          ],
+        },
+      },
+    });
+
+  const { items } = await new PsnStore("en-us").getCategoryGrid("cat-1");
+
+  assert.deepEqual(items[0].price, membersPrice);
+  const { serviceBranding: _, ...openPrice } = membersPrice;
+  assert.deepEqual(items[1].price, openPrice);
+});

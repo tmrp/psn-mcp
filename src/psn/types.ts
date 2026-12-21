@@ -193,6 +193,29 @@ export interface PurchasedGame {
   lastPlayedDateTime?: string;
 }
 
+/**
+ * An entry on the authenticated account's store wishlist: a product, or a
+ * game that has no product to buy yet, whose `id` is then a concept id.
+ */
+export interface WishlistItem {
+  __typename?: string;
+  id: string;
+  name: string;
+  platforms?: string[] | null;
+  boxArt?: { url?: string | null } | null;
+  /** Absent for an item the store cannot price in the account's region. */
+  price?: {
+    basePrice?: string | null;
+    discountedPrice?: string | null;
+    discountText?: string | null;
+    isFree?: boolean | null;
+    isExclusive?: boolean | null;
+    isTiedToSubscription?: boolean | null;
+    serviceBranding?: string[] | null;
+  } | null;
+  localizedStoreDisplayClassification?: string | null;
+}
+
 export interface PurchasedGamesPageInfo {
   isLast: boolean;
   offset: number;

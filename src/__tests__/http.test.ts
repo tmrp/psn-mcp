@@ -153,3 +153,22 @@ test("ownAccountId reads the authenticated account's id from the access token", 
   // "test-token" is not a JWT, so it carries no account id.
   assert.equal(await new PsnHttpClient(tokens).ownAccountId(), undefined);
 });
+
+test("request reports why the GraphQL API rejected a query hash", async () => {
+  globalThis.fetch = async () =>
+    Response.json({ message: "Query abc123 not whitelisted" }, { status: 400 });
+
+  const client = new PsnHttpClient(tokens);
+  await assert.rejects(
+    client.request("/graphql/v1/op", { api: "web" }),
+    (error) => {
+      assert.ok(error instanceof PsnApiError);
+      assert.equal(error.status, 400);
+      assert.equal(
+        error.message,
+        "PSN API request to /graphql/v1/op failed with HTTP 400: Query abc123 not whitelisted",
+      );
+      return true;
+    },
+  );
+});

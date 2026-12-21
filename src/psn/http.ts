@@ -70,6 +70,7 @@ export class PsnHttpClient {
         const errorBody = body as {
           error?: { message?: unknown };
           errors?: { message?: unknown }[];
+          message?: unknown;
         };
         const restMessage = errorBody?.error?.message;
         const detail =
@@ -83,7 +84,11 @@ export class PsnHttpClient {
                       typeof message === "string" && message.trim().length > 0,
                   )
                   .join("; ")
-              : undefined;
+              : // How the web GraphQL API rejects a query hash it does not accept.
+                typeof errorBody?.message === "string" &&
+                  errorBody.message.trim()
+                ? errorBody.message
+                : undefined;
         if (detail) message += `: ${detail}`;
       } catch {
         // Non-JSON error body; keep the generic message.
