@@ -5,9 +5,12 @@ import { PsnApiError, type PsnHttpClient } from "../psn/http.js";
 
 function apiWithStub(
   handler: (path: string, options?: unknown) => unknown,
+  /** The account id the access token carries, if it carries one. */
+  ownAccountId?: string,
 ): PsnApi {
   const http = {
     request: async (path: string, options?: unknown) => handler(path, options),
+    ownAccountId: async () => ownAccountId,
   };
   return new PsnApi(http as unknown as PsnHttpClient);
 }
@@ -55,6 +58,80 @@ test("resolveAccountId fails clearly when no exact match exists", async () => {
   await assert.rejects(
     api.resolveAccountId("nobody-here"),
     /No PSN user found/,
+  );
+});
+
+const NO_SEARCH_RESULTS = {
+  domainResponses: [{ totalResultCount: 0, results: [] }],
+};
+
+test("resolveAccountId resolves the authenticated account's own online id, which search leaves out", async () => {
+  const paths: string[] = [];
+  const api = apiWithStub((path) => {
+    paths.push(path);
+    if (path === "/search/v1/universalSearch") return NO_SEARCH_RESULTS;
+    return { onlineId: "Some_Player" };
+  }, "999");
+
+  assert.equal(await api.resolveAccountId("some_player"), "999");
+  assert.deepEqual(paths, [
+    "/search/v1/universalSearch",
+    "/userProfile/v1/internal/users/999/profiles",
+  ]);
+  await assert.rejects(
+    api.resolveAccountId("someone_else"),
+    /No PSN user found with online id "someone_else"/,
+  );
+});
+
+test("resolveAccountId still reports no user when the own-account check cannot run", async () => {
+  const api = apiWithStub((path) => {
+    if (path === "/search/v1/universalSearch") return NO_SEARCH_RESULTS;
+    throw new PsnApiError("HTTP 503", 503);
+  });
+
+  await assert.rejects(
+    api.resolveAccountId("some_player"),
+    /No PSN user found with online id "some_player"/,
+  );
+});
+
+test('getProfile looks "me" up by the account id in the access token', async () => {
+  const paths: string[] = [];
+  const api = apiWithStub((path) => {
+    paths.push(path);
+    return { onlineId: "Some_Player" };
+  }, "999");
+
+  assert.deepEqual(await api.getProfile("me"), { onlineId: "Some_Player" });
+  await api.getProfile("123");
+  assert.deepEqual(paths, [
+    "/userProfile/v1/internal/users/999/profiles",
+    "/userProfile/v1/internal/users/123/profiles",
+  ]);
+});
+
+test("getOwnAccountId falls back to the trophy summary when the token carries no account id", async () => {
+  const paths: string[] = [];
+  const api = apiWithStub((path) => {
+    paths.push(path);
+    return path.endsWith("/trophySummary")
+      ? { accountId: "999", trophyLevel: 1 }
+      : { onlineId: "Some_Player" };
+  });
+
+  assert.equal(await api.getOwnAccountId(), "999");
+  await api.getProfile("me");
+  assert.deepEqual(paths, [
+    "/trophy/v1/users/me/trophySummary",
+    "/trophy/v1/users/me/trophySummary",
+    "/userProfile/v1/internal/users/999/profiles",
+  ]);
+
+  const unknown = apiWithStub(() => ({}));
+  await assert.rejects(
+    unknown.getOwnAccountId(),
+    /did not report the authenticated account's id/,
   );
 });
 

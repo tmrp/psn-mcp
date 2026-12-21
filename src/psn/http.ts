@@ -1,4 +1,4 @@
-import type { TokenManager } from "./auth.js";
+import { accountIdFromAccessToken, type TokenManager } from "./auth.js";
 
 const API_BASES = {
   mobile: "https://m.np.playstation.com/api",
@@ -31,6 +31,14 @@ export interface RequestOptions {
 /** Authenticated JSON client for Sony's mobile and web APIs. */
 export class PsnHttpClient {
   constructor(private readonly tokens: TokenManager) {}
+
+  /**
+   * The authenticated account's numeric id, read from the access token, or
+   * undefined if the token does not carry one.
+   */
+  async ownAccountId(): Promise<string | undefined> {
+    return accountIdFromAccessToken(await this.tokens.getAccessToken());
+  }
 
   async request<T>(path: string, options: RequestOptions = {}): Promise<T> {
     const accessToken = await this.tokens.getAccessToken();

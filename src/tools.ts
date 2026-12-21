@@ -688,7 +688,7 @@ export function registerTools(
       description:
         "Get a PlayStation Network user's profile: online id, about-me, avatars, " +
         "languages, and PS Plus / verification status.",
-      inputSchema: z.object({ user: userParam }),
+      inputSchema: z.object({ user: userParam.default("me") }),
     },
     handle(async ({ user }) =>
       psn.getProfile(await psn.resolveAccountId(user)),

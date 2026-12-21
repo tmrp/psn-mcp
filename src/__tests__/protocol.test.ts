@@ -490,6 +490,53 @@ test("trophy-progress tool defaults to unearned trophies and validates inputs", 
   }
 });
 
+test("profile tool looks up the authenticated account by default", async () => {
+  const calls: unknown[][] = [];
+  const psn = {
+    resolveAccountId: async (user: string) => user,
+    getProfile: async (...args: unknown[]) => {
+      calls.push(args);
+      return { onlineId: "Some_Player" };
+    },
+  } as unknown as PsnApi;
+  const transport = new TestTransport();
+  const handle = serveStdio(() => buildTestServer(psn), { transport });
+  let id = 0;
+  const callTool = async (args: Record<string, unknown>) =>
+    resultOf(
+      await transport.request({
+        jsonrpc: "2.0",
+        id: ++id,
+        method: "tools/call",
+        params: {
+          name: "psn_get_profile",
+          arguments: args,
+          _meta: {
+            [PROTOCOL_VERSION_META_KEY]: "2026-07-28",
+            [CLIENT_INFO_META_KEY]: { name: "profile-test", version: "1.0.0" },
+            [CLIENT_CAPABILITIES_META_KEY]: {},
+          },
+        },
+      } as JSONRPCMessage),
+    );
+
+  try {
+    await transport.started;
+    const result = await callTool({});
+    assert.deepEqual(
+      JSON.parse((result.content as Array<{ text: string }>)[0].text),
+      { onlineId: "Some_Player" },
+    );
+    await callTool({ user: "Other_Player" });
+    assert.deepEqual(calls, [["me"], ["Other_Player"]]);
+
+    assert.equal((await callTool({ user: 5 })).isError, true);
+    assert.equal(calls.length, 2, "invalid input must not call PSN");
+  } finally {
+    await handle.close();
+  }
+});
+
 test("find-game tool searches the authenticated account by default and validates inputs", async () => {
   const calls: unknown[][] = [];
   const psn = {

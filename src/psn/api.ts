@@ -139,9 +139,26 @@ export class PsnApi {
 
   // ---- Users -------------------------------------------------------------
 
-  getProfile(accountId: string): Promise<UserProfile> {
+  /**
+   * The authenticated account's numeric id, for the places where "me" does
+   * not work. The access token carries it; the trophy summary, which reports
+   * it too, stands in for a token that does not.
+   */
+  async getOwnAccountId(): Promise<string> {
+    const fromToken = await this.http.ownAccountId();
+    if (fromToken) return fromToken;
+    const { accountId } = await this.getTrophySummary("me");
+    if (!accountId) {
+      throw new Error("PSN did not report the authenticated account's id.");
+    }
+    return accountId;
+  }
+
+  async getProfile(accountId: string): Promise<UserProfile> {
+    // Unlike the other user endpoints, this one answers "me" with HTTP 400.
+    const id = accountId === "me" ? await this.getOwnAccountId() : accountId;
     return this.http.request<UserProfile>(
-      `/userProfile/v1/internal/users/${encodeURIComponent(accountId)}/profiles`,
+      `/userProfile/v1/internal/users/${encodeURIComponent(id)}/profiles`,
     );
   }
 
@@ -169,7 +186,9 @@ export class PsnApi {
   /**
    * Resolves a user reference to an account id. Accepts "me", a numeric
    * account id (passed through), or an online id which is looked up via
-   * universal search and matched exactly (case-insensitively).
+   * universal search and matched exactly (case-insensitively). An online id
+   * the search does not know is checked against the authenticated account's
+   * own, which the search leaves out.
    */
   async resolveAccountId(user: string): Promise<string> {
     const trimmed = user.trim();
@@ -182,12 +201,29 @@ export class PsnApi {
         r.socialMetadata?.onlineId?.toLowerCase() === trimmed.toLowerCase(),
     );
     if (!match?.socialMetadata?.accountId) {
+      // PSN's player search does not list the account that is searching.
+      const ownAccountId = await this.ownAccountIdFor(trimmed);
+      if (ownAccountId) return ownAccountId;
       throw new Error(
         `No PSN user found with online id "${trimmed}". ` +
           "Try psn_search_players to find the exact online id.",
       );
     }
     return match.socialMetadata.accountId;
+  }
+
+  /** The authenticated account's id if `onlineId` is its own. */
+  private async ownAccountIdFor(onlineId: string): Promise<string | undefined> {
+    try {
+      const accountId = await this.getOwnAccountId();
+      const profile = await this.getProfile(accountId);
+      return profile.onlineId?.toLowerCase() === onlineId.toLowerCase()
+        ? accountId
+        : undefined;
+    } catch {
+      // The search has answered; a failed check here must not replace that.
+      return undefined;
+    }
   }
 
   getFriends(

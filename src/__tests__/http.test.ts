@@ -137,3 +137,19 @@ test("request uses GraphQL errors when the REST error message is malformed", asy
     });
   }
 });
+
+test("ownAccountId reads the authenticated account's id from the access token", async () => {
+  const claims = Buffer.from(
+    JSON.stringify({ account_id: "1234567890123456789" }),
+  ).toString("base64url");
+  const jwtTokens = {
+    getAccessToken: async () => `header.${claims}.signature`,
+  } as unknown as TokenManager;
+
+  assert.equal(
+    await new PsnHttpClient(jwtTokens).ownAccountId(),
+    "1234567890123456789",
+  );
+  // "test-token" is not a JWT, so it carries no account id.
+  assert.equal(await new PsnHttpClient(tokens).ownAccountId(), undefined);
+});
