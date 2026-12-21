@@ -1052,6 +1052,12 @@ const trophyGroupIdParam = z
       'platinum requires), or "001", "002"... for add-ons.',
   );
 
+/**
+ * Reads PSN or the store and changes nothing. Clients use this to tell which
+ * calls can run without asking the user first.
+ */
+const READS_PSN = { readOnlyHint: true, openWorldHint: true } as const;
+
 function jsonResult(data: unknown) {
   return {
     content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }],
@@ -1084,6 +1090,8 @@ export function registerTools(
     "psn_auth_status",
     {
       title: "Get PSN auth status",
+      // Reports this server's own state; it does not contact PSN.
+      annotations: { readOnlyHint: true, openWorldHint: false },
       description:
         "Check whether this MCP server has PSN account credentials configured.",
       inputSchema: z.object({}),
@@ -1099,6 +1107,13 @@ export function registerTools(
     "psn_begin_login",
     {
       title: "Begin PSN login",
+      // Opens a browser window; calling it again reuses the open one.
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
       description:
         "Open a temporary browser profile for PlayStation login. After signing in, " +
         "call psn_complete_login to capture the NPSSO token automatically.",
@@ -1111,6 +1126,13 @@ export function registerTools(
     "psn_complete_login",
     {
       title: "Complete PSN login",
+      // Saves the token for the sign-in the user just completed, replacing
+      // any stored one. No PSN data is changed.
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        openWorldHint: true,
+      },
       description:
         "Capture the NPSSO token from the browser opened by psn_begin_login, verify it, " +
         "and save it for future MCP server starts.",
@@ -1134,6 +1156,13 @@ export function registerTools(
     "psn_cancel_login",
     {
       title: "Cancel PSN login",
+      // Closes the login browser and removes its temporary profile.
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
       description:
         "Close the temporary browser profile opened by psn_begin_login without saving credentials.",
       inputSchema: z.object({}),
@@ -1148,6 +1177,7 @@ export function registerTools(
     "psn_get_profile",
     {
       title: "Get PSN profile",
+      annotations: READS_PSN,
       description:
         "Get a PlayStation Network user's profile: online id, about-me, avatars, " +
         "languages, and PS Plus / verification status.",
@@ -1162,6 +1192,7 @@ export function registerTools(
     "psn_search_players",
     {
       title: "Search PSN players",
+      annotations: READS_PSN,
       description:
         "Search PlayStation Network for players by name. Returns matching online ids, " +
         "account ids, and avatars. Useful for finding a user's account id.",
@@ -1196,6 +1227,7 @@ export function registerTools(
     "psn_get_friends",
     {
       title: "Get PSN friends",
+      annotations: READS_PSN,
       description:
         "List a user's PSN friends with their profiles. Friends lists other than your " +
         "own are only visible if that user's privacy settings allow it.",
@@ -1233,6 +1265,7 @@ export function registerTools(
     "psn_get_presence",
     {
       title: "Get PSN presence",
+      annotations: READS_PSN,
       description:
         "Get a user's current online status: whether they are online, on which " +
         "platform (PS5/PS4), what game they are playing, and when they were last online.",
@@ -1247,6 +1280,7 @@ export function registerTools(
     "psn_get_friends_presence",
     {
       title: "Get PSN friends' presence",
+      annotations: READS_PSN,
       description:
         "See which of a user's PSN friends are online right now, on which platform, " +
         "and what they are playing, in one call. Prefer this over calling " +
@@ -1294,6 +1328,7 @@ export function registerTools(
     "psn_find_game",
     {
       title: "Find a game by name",
+      annotations: READS_PSN,
       description:
         "Find a game in a user's play history and trophy list by name, in one " +
         "call. Each match carries the ids the game-specific tools take - its " +
@@ -1336,6 +1371,7 @@ export function registerTools(
     "psn_get_trophy_summary",
     {
       title: "Get trophy summary",
+      annotations: READS_PSN,
       description:
         "Get a user's overall trophy summary: trophy level, tier, progress to next " +
         "level, and total bronze/silver/gold/platinum counts.",
@@ -1350,6 +1386,7 @@ export function registerTools(
     "psn_get_trophy_titles",
     {
       title: "Get trophy titles",
+      annotations: READS_PSN,
       description:
         "List the games a user has earned trophies in, ordered by most recently " +
         "played, with per-game progress and earned counts. Returns each game's " +
@@ -1380,6 +1417,7 @@ export function registerTools(
     "psn_get_title_trophies",
     {
       title: "Get a game's trophy list",
+      annotations: READS_PSN,
       description:
         "Get the full trophy list defined for a game (names, descriptions, types, " +
         "groups). Get npCommunicationId and npServiceName from psn_find_game or " +
@@ -1415,6 +1453,7 @@ export function registerTools(
     "psn_get_earned_trophies",
     {
       title: "Get a user's earned trophies for a game",
+      annotations: READS_PSN,
       description:
         "Get which trophies a user has earned in a specific game, including earned " +
         "timestamps and global rarity. This returns ids and earned state only; " +
@@ -1454,6 +1493,7 @@ export function registerTools(
     "psn_get_trophy_progress",
     {
       title: "Get a user's trophy progress in a game",
+      annotations: READS_PSN,
       description:
         "See what a user has and hasn't earned in one game, in one call: every " +
         "trophy's name, description, type, and global rarity merged with whether " +
@@ -1483,6 +1523,7 @@ export function registerTools(
     "psn_get_recent_trophies",
     {
       title: "Get a user's recently earned trophies",
+      annotations: READS_PSN,
       description:
         "List the trophies a user earned in the last few days across all their " +
         "games, newest first, in one call: each trophy's name, description, " +
@@ -1520,6 +1561,7 @@ export function registerTools(
     "psn_compare_trophies",
     {
       title: "Compare two users' trophies in a game",
+      annotations: READS_PSN,
       description:
         "Compare two users' trophies in one game, in one call: the trophies " +
         "each has earned that the other has not, with names, descriptions, " +
@@ -1550,6 +1592,7 @@ export function registerTools(
     "psn_get_played_games",
     {
       title: "Get played games",
+      annotations: READS_PSN,
       description:
         "List the PS4/PS5 games a user has played, with play counts, first/last " +
         "played dates, and total play duration. Subject to the user's privacy settings.",
@@ -1579,6 +1622,7 @@ export function registerTools(
     "psn_get_purchased_games",
     {
       title: "Get purchased games",
+      annotations: READS_PSN,
       description:
         "List the authenticated account's digital PS4/PS5 game library, including " +
         "games never played. Returns names, artwork, platforms, product/title/entitlement " +
@@ -1628,6 +1672,7 @@ export function registerTools(
     "psn_get_wishlist",
     {
       title: "Get wishlist",
+      annotations: READS_PSN,
       description:
         "List the authenticated account's PlayStation Store wishlist with " +
         "current prices: each item's name, product id, platforms, base price, " +
@@ -1656,6 +1701,7 @@ export function registerTools(
     "psn_get_store_deals",
     {
       title: "Get PlayStation Store deals",
+      annotations: READS_PSN,
       description:
         "List games currently on sale on the PlayStation Store, with base price, " +
         "sale price, and discount percentage. Set includeRatings to also fetch each " +
@@ -1692,6 +1738,7 @@ export function registerTools(
     "psn_get_store_product",
     {
       title: "Get PlayStation Store product",
+      annotations: READS_PSN,
       description:
         "Get a store product's details: current price, discount, platforms, and " +
         "community star rating with rating count and distribution. price is what " +
@@ -1711,6 +1758,7 @@ export function registerTools(
     "psn_search_store",
     {
       title: "Search the PlayStation Store",
+      annotations: READS_PSN,
       description:
         "Search the PlayStation Store catalog for games, bundles, and add-ons by " +
         "name. Returns product ids, current prices, and any active discounts.",
