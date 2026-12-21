@@ -5,9 +5,12 @@ import { PsnApiError, type PsnHttpClient } from "../psn/http.js";
 
 function apiWithStub(
   handler: (path: string, options?: unknown) => unknown,
+  /** The account id the access token carries, if it carries one. */
+  ownAccountId?: string,
 ): PsnApi {
   const http = {
     request: async (path: string, options?: unknown) => handler(path, options),
+    ownAccountId: async () => ownAccountId,
   };
   return new PsnApi(http as unknown as PsnHttpClient);
 }
@@ -55,6 +58,80 @@ test("resolveAccountId fails clearly when no exact match exists", async () => {
   await assert.rejects(
     api.resolveAccountId("nobody-here"),
     /No PSN user found/,
+  );
+});
+
+const NO_SEARCH_RESULTS = {
+  domainResponses: [{ totalResultCount: 0, results: [] }],
+};
+
+test("resolveAccountId resolves the authenticated account's own online id, which search leaves out", async () => {
+  const paths: string[] = [];
+  const api = apiWithStub((path) => {
+    paths.push(path);
+    if (path === "/search/v1/universalSearch") return NO_SEARCH_RESULTS;
+    return { onlineId: "Some_Player" };
+  }, "999");
+
+  assert.equal(await api.resolveAccountId("some_player"), "999");
+  assert.deepEqual(paths, [
+    "/search/v1/universalSearch",
+    "/userProfile/v1/internal/users/999/profiles",
+  ]);
+  await assert.rejects(
+    api.resolveAccountId("someone_else"),
+    /No PSN user found with online id "someone_else"/,
+  );
+});
+
+test("resolveAccountId still reports no user when the own-account check cannot run", async () => {
+  const api = apiWithStub((path) => {
+    if (path === "/search/v1/universalSearch") return NO_SEARCH_RESULTS;
+    throw new PsnApiError("HTTP 503", 503);
+  });
+
+  await assert.rejects(
+    api.resolveAccountId("some_player"),
+    /No PSN user found with online id "some_player"/,
+  );
+});
+
+test('getProfile looks "me" up by the account id in the access token', async () => {
+  const paths: string[] = [];
+  const api = apiWithStub((path) => {
+    paths.push(path);
+    return { onlineId: "Some_Player" };
+  }, "999");
+
+  assert.deepEqual(await api.getProfile("me"), { onlineId: "Some_Player" });
+  await api.getProfile("123");
+  assert.deepEqual(paths, [
+    "/userProfile/v1/internal/users/999/profiles",
+    "/userProfile/v1/internal/users/123/profiles",
+  ]);
+});
+
+test("getOwnAccountId falls back to the trophy summary when the token carries no account id", async () => {
+  const paths: string[] = [];
+  const api = apiWithStub((path) => {
+    paths.push(path);
+    return path.endsWith("/trophySummary")
+      ? { accountId: "999", trophyLevel: 1 }
+      : { onlineId: "Some_Player" };
+  });
+
+  assert.equal(await api.getOwnAccountId(), "999");
+  await api.getProfile("me");
+  assert.deepEqual(paths, [
+    "/trophy/v1/users/me/trophySummary",
+    "/trophy/v1/users/me/trophySummary",
+    "/userProfile/v1/internal/users/999/profiles",
+  ]);
+
+  const unknown = apiWithStub(() => ({}));
+  await assert.rejects(
+    unknown.getOwnAccountId(),
+    /did not report the authenticated account's id/,
   );
 });
 
@@ -323,4 +400,234 @@ test("getAllTitleTrophies stops when nextOffset fails to advance", async () => {
 
   assert.equal(requests, 2);
   assert.equal(result.trophies.length, 2);
+});
+
+/** A game list endpoint serving `total` entries under `key`, `pageSize` at a time. */
+function pagedList(
+  key: "titles" | "trophyTitles",
+  total: number,
+  pageSize: number,
+  { reportNextOffset = true, reportTotal = true } = {},
+) {
+  const calls: Array<{ path: string; query: Record<string, unknown> }> = [];
+  const api = apiWithStub((path, options) => {
+    const { query } = options as { query: Record<string, unknown> };
+    calls.push({ path, query });
+    const offset = query.offset as number;
+    const end = Math.min(
+      offset + Math.min(pageSize, query.limit as number),
+      total,
+    );
+    return {
+      [key]: Array.from({ length: Math.max(end - offset, 0) }, (_, i) => ({
+        titleId: `GAME${offset + i}`,
+      })),
+      ...(reportTotal ? { totalItemCount: total } : {}),
+      ...(reportNextOffset && end < total ? { nextOffset: end } : {}),
+    };
+  });
+  return { api, calls };
+}
+
+test("getAllPlayedGames reads every page of a play history, 200 games at a time", async () => {
+  const { api, calls } = pagedList("titles", 450, 200);
+
+  const games = await api.getAllPlayedGames("42");
+
+  assert.deepEqual(
+    games.map((game) => game.titleId),
+    Array.from({ length: 450 }, (_, i) => `GAME${i}`),
+  );
+  assert.deepEqual(calls, [
+    {
+      path: "/gamelist/v2/users/42/titles",
+      query: {
+        categories: "ps4_game,ps5_native_game,pspc_game",
+        limit: 200,
+        offset: 0,
+      },
+    },
+    {
+      path: "/gamelist/v2/users/42/titles",
+      query: {
+        categories: "ps4_game,ps5_native_game,pspc_game",
+        limit: 200,
+        offset: 200,
+      },
+    },
+    {
+      path: "/gamelist/v2/users/42/titles",
+      query: {
+        categories: "ps4_game,ps5_native_game,pspc_game",
+        limit: 200,
+        offset: 400,
+      },
+    },
+  ]);
+});
+
+test("getAllPlayedGames pages by the games read when PSN reports no nextOffset", async () => {
+  const { api, calls } = pagedList("titles", 450, 200, {
+    reportNextOffset: false,
+  });
+
+  const games = await api.getAllPlayedGames("me");
+
+  assert.equal(games.length, 450);
+  assert.deepEqual(
+    calls.map((call) => call.query.offset),
+    [0, 200, 400],
+  );
+});
+
+test("getAllPlayedGames stops at an empty page when PSN reports no total", async () => {
+  const { api, calls } = pagedList("titles", 400, 200, {
+    reportNextOffset: false,
+    reportTotal: false,
+  });
+
+  const games = await api.getAllPlayedGames("me");
+
+  assert.equal(games.length, 400);
+  assert.deepEqual(
+    calls.map((call) => call.query.offset),
+    [0, 200, 400],
+  );
+});
+
+test("getAllPlayedGames reads a list PSN returns nothing for as empty", async () => {
+  const api = apiWithStub(() => ({}));
+  assert.deepEqual(await api.getAllPlayedGames("42"), []);
+});
+
+test("getAllTrophyTitles follows nextOffset through a trophy list, 800 titles at a time", async () => {
+  const { api, calls } = pagedList("trophyTitles", 1000, 800);
+
+  const titles = await api.getAllTrophyTitles("42");
+
+  assert.equal(titles.length, 1000);
+  assert.deepEqual(calls, [
+    {
+      path: "/trophy/v1/users/42/trophyTitles",
+      query: { limit: 800, offset: 0 },
+    },
+    {
+      path: "/trophy/v1/users/42/trophyTitles",
+      query: { limit: 800, offset: 800 },
+    },
+  ]);
+});
+
+test("getAllTrophyTitles follows the offsets PSN reports when it serves smaller pages", async () => {
+  const { api, calls } = pagedList("trophyTitles", 250, 100);
+
+  const titles = await api.getAllTrophyTitles("me");
+
+  assert.equal(titles.length, 250);
+  assert.deepEqual(
+    calls.map((call) => call.query.offset),
+    [0, 100, 200],
+  );
+});
+
+test("getAllTrophyTitles stops when nextOffset fails to advance", async () => {
+  let requests = 0;
+  const api = apiWithStub(() => {
+    requests++;
+    return {
+      trophyTitles: [{ npCommunicationId: `NPWR${requests}` }],
+      totalItemCount: 99,
+      nextOffset: 1,
+    };
+  });
+
+  const titles = await api.getAllTrophyTitles("me");
+
+  assert.equal(requests, 2);
+  assert.equal(titles.length, 2);
+});
+
+const TROPHY_SET_LOOKUP_PATH = "/trophy/v1/users/42/titles/trophyTitles";
+
+/** A title id lookup that answers for each requested id, unless it is in `unknown`. */
+function trophySetLookup(unknown: string[] = []) {
+  const requests: string[] = [];
+  const api = apiWithStub((path, options) => {
+    assert.equal(path, TROPHY_SET_LOOKUP_PATH);
+    const { npTitleIds } = (options as { query: { npTitleIds: string } }).query;
+    requests.push(npTitleIds);
+    const ids = npTitleIds.split(",");
+    if (ids.some((id) => unknown.includes(id))) {
+      throw new PsnApiError("Resource not found", 404);
+    }
+    return {
+      // PSN answers in its own order.
+      titles: ids.reverse().map((id) => ({
+        npTitleId: id,
+        trophyTitles:
+          id === "NOTROPHIES"
+            ? []
+            : [{ npCommunicationId: `SET_${id}`, npServiceName: "trophy2" }],
+      })),
+    };
+  });
+  return { api, requests };
+}
+
+test("getTrophySetsByTitleId looks title ids up five at a time, keyed by title id", async () => {
+  const { api, requests } = trophySetLookup();
+  const ids = ["A", "B", "C", "D", "E", "NOTROPHIES", "G"];
+
+  const sets = await api.getTrophySetsByTitleId("42", ids);
+
+  assert.deepEqual(requests.sort(), ["A,B,C,D,E", "NOTROPHIES,G"]);
+  assert.deepEqual(
+    Object.fromEntries(sets),
+    Object.fromEntries(
+      ids.map((id) => [
+        id,
+        id === "NOTROPHIES"
+          ? []
+          : [{ npCommunicationId: `SET_${id}`, npServiceName: "trophy2" }],
+      ]),
+    ),
+  );
+});
+
+test("getTrophySetsByTitleId makes no request for an empty list", async () => {
+  assert.equal((await noNetwork.getTrophySetsByTitleId("42", [])).size, 0);
+});
+
+test("getTrophySetsByTitleId looks a rejected batch up one title id at a time", async () => {
+  const { api, requests } = trophySetLookup(["B"]);
+
+  const sets = await api.getTrophySetsByTitleId("42", ["A", "B", "C"]);
+
+  assert.deepEqual(requests, ["A,B,C", "A", "B", "C"]);
+  assert.deepEqual([...sets.keys()], ["A", "C"]);
+});
+
+test("getTrophySetsByTitleId leaves out a lone title id PSN does not know", async () => {
+  const { api, requests } = trophySetLookup(["A"]);
+
+  const sets = await api.getTrophySetsByTitleId("42", ["A"]);
+
+  assert.deepEqual(requests, ["A"]);
+  assert.equal(sets.size, 0);
+});
+
+test("getTrophySetsByTitleId fails on errors that affect every request", async () => {
+  for (const status of [401, 429, 503]) {
+    const requests: string[] = [];
+    const api = apiWithStub((_path, options) => {
+      requests.push(
+        (options as { query: { npTitleIds: string } }).query.npTitleIds,
+      );
+      throw new PsnApiError(`HTTP ${status}`, status);
+    });
+    await assert.rejects(api.getTrophySetsByTitleId("42", ["A", "B"]), {
+      status,
+    });
+    assert.deepEqual(requests, ["A,B"], `HTTP ${status}`);
+  }
 });

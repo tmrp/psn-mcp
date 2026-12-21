@@ -29,6 +29,7 @@ PlayStation mobile app does and talks directly to Sony's mobile and web APIs.
 - 🟢 **Live presence** — see which friends are online, on which platform, and what they're playing, in one call
 - 🏆 **Trophies** — levels, tiers, per-game progress, and what's left to earn in a game with names and global rarity, in one call
 - ⏱️ **Play history** — PS4/PS5 games with play counts and total durations
+- 🔎 **Game lookup** — find a game by name and get its ids, play time, and trophy progress, in one call
 - 🎮 **Purchased library** — digital PS4/PS5 games, including unplayed titles, with artwork and license metadata
 - 🛒 **Store** — deals, prices, discounts, and review scores, **no PSN account required**
 - 🔒 **Zero client deps** — pure TypeScript on Node `fetch`, credentials stored owner-only
@@ -106,6 +107,7 @@ tools start failing with an auth error, run the login flow again.
 | `psn_get_friends`          | A user's friends list, resolved to profiles                        |
 | `psn_get_presence`         | Online status, current platform, and the game being played         |
 | `psn_get_friends_presence` | Which friends are online, on which platform, and what they play    |
+| `psn_find_game`            | Find a user's game by name: ids, play time, and trophy progress    |
 | `psn_get_trophy_summary`   | Trophy level, tier, and total trophy counts                        |
 | `psn_get_trophy_titles`    | Games with trophy progress, most recently played first             |
 | `psn_get_title_trophies`   | Full trophy list defined for a game (names, types, groups)         |
@@ -129,6 +131,23 @@ Up to 500 friends are checked per call; pass the returned `nextOffset` as
 `offset` for longer lists. Set `onlineOnly: false` to return every friend
 checked, online first, with last-online dates. That mode looks up a profile for
 each friend, so pass a smaller `limit`.
+
+`psn_find_game` looks a game up by name, so a question about one game does not
+start with paging through a list for its id. It searches the user's whole play
+history and trophy list and returns only the matches, each with the `titleId`
+and the `npCommunicationId` and `npServiceName` the other tools take, along
+with play time and trophy progress. Matching ignores case, accents, and
+punctuation, and every word of the query must appear in the name: `spiderman 2`
+finds "Marvel's Spider-Man™ 2". An exact name comes first, then names
+containing the query as a phrase, then the rest, most recently played first
+within each. Up to 10 games are returned by default (`limit`, at most 50), and
+`truncated` says when more matched. A game from the play history lists its
+`trophySets`; one found only in the trophy list, such as a PS3 or PS Vita game,
+has no `titleId` or play time. `playedGamesChecked` and `trophyTitlesChecked`
+are the number of entries searched. If privacy settings hide one of the two
+lists, the other is still searched and `playedGamesError` or
+`trophyTitlesError` says which was unavailable. Only games the user has played
+or has trophies in are found; use `psn_search_store` for the store catalog.
 
 `psn_get_purchased_games` accesses only the authenticated account and has no
 `user` parameter. It returns digital library entitlements, including unplayed
@@ -160,13 +179,14 @@ data was available, not zero time played. If the lookup fails, the library
 still returns with a `playTimeError` explaining why play time is unavailable.
 
 For PS5 titles pass `npServiceName: "trophy2"`; for PS4 and earlier use
-`"trophy"`. `psn_get_trophy_titles` reports the right value per game.
+`"trophy"`. `psn_find_game` and `psn_get_trophy_titles` report the right value
+per game.
 
 `psn_get_trophy_progress` answers "what do I have left in this game?" in one
 call. It merges each trophy's name, description, type, and global rarity with
 whether and when the user earned it. Identify the game by `titleId`, as returned
-by `psn_get_played_games`, `psn_get_purchased_games`, and presence, or by
-`npCommunicationId` with `npServiceName`. By default it lists the trophies still
+by `psn_find_game`, `psn_get_played_games`, `psn_get_purchased_games`, and
+presence, or by `npCommunicationId` with `npServiceName`. By default it lists the trophies still
 to earn, most commonly earned first; pass `status: "earned"` for earned trophies,
 newest first, or `status: "all"` for the whole list. `earnedCount`,
 `trophyCount`, the per-type counts, and the per-group counts in `trophyGroups`
@@ -213,9 +233,9 @@ first).
 
 > _"Which trophies am I still missing in Astro Bot, and how rare are they?"_
 
-Finds the game via `psn_get_trophy_titles` (getting its `npCommunicationId` and
-`npServiceName`), then calls `psn_get_trophy_progress`, which lists the unearned
-trophies with their names, descriptions, and global rarity.
+Finds the game with `psn_find_game` (getting its `titleId`), then calls
+`psn_get_trophy_progress`, which lists the unearned trophies with their names,
+descriptions, and global rarity.
 
 > _"How close am I to the platinum in the game I'm playing right now?"_
 
@@ -227,6 +247,11 @@ Calls `psn_get_presence` for the current game's title id, then
 > _"How many hours have I put into my ten most-played PS5 games?"_
 
 Calls `psn_get_played_games` and ranks by total play duration.
+
+> _"How long have I played Elden Ring, and how far am I through its trophies?"_
+
+Calls `psn_find_game` with `query: "elden ring"`, which returns the game's play
+time and trophy progress together.
 
 #### 🎮 Purchased games
 
@@ -268,11 +293,13 @@ src/
     types.ts      PSN API response types
 ```
 
-The store module works differently from the account API: the store's GraphQL
-endpoint only accepts Sony's whitelisted persisted queries, so it instead reads
-the Apollo state and star-rating payloads that the store server-renders into
-every page's `__NEXT_DATA__` blob. This needs no authentication but is
-inherently coupled to the store's page structure.
+The store module needs no authentication and reads the public store the way
+its own pages do. Deals and search come from the store's GraphQL API, which
+only runs Sony's whitelisted queries and takes them by the hash of their text.
+Product details and star ratings come from the Apollo state and micro-frontend
+payloads the store server-renders into each product page's `__NEXT_DATA__`
+blob. Both are coupled to the store: a retired query hash or a changed page
+structure is returned as a tool error.
 
 The purchased library uses the authenticated web GraphQL API's persisted
 `getPurchasedGameList` query. Like the other undocumented endpoints, its query

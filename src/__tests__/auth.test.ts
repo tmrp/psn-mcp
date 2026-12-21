@@ -1,6 +1,7 @@
 import { test, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import {
+  accountIdFromAccessToken,
   authenticateWithNpsso,
   PsnAuthError,
   TokenManager,
@@ -154,4 +155,35 @@ test("TokenManager caches the access token until it nears expiry", async () => {
   assert.equal(await manager.getAccessToken(), "access-1");
   assert.equal(await manager.getAccessToken(), "access-1");
   assert.equal(authCalls, 1);
+});
+
+/** An unsigned JWT with the given claims, shaped like a PSN access token. */
+function jwt(claims: unknown): string {
+  const part = (value: unknown) =>
+    Buffer.from(JSON.stringify(value)).toString("base64url");
+  return `${part({ alg: "RS256" })}.${part(claims)}.signature`;
+}
+
+test("accountIdFromAccessToken reads the account id out of a JWT access token", () => {
+  assert.equal(
+    accountIdFromAccessToken(
+      jwt({ account_id: "1234567890123456789", locale: "en-US" }),
+    ),
+    "1234567890123456789",
+  );
+});
+
+test("accountIdFromAccessToken returns nothing for a token without a usable account id", () => {
+  for (const token of [
+    "",
+    "opaque-access-token",
+    "not.base64url-json.signature",
+    jwt({ locale: "en-US" }),
+    jwt({ account_id: 1234567890 }),
+    jwt({ account_id: "me" }),
+    jwt(null),
+    jwt("claims"),
+  ]) {
+    assert.equal(accountIdFromAccessToken(token), undefined, token);
+  }
 });

@@ -21,6 +21,23 @@ function storePage(nextData: object): Response {
   });
 }
 
+/** A request to the store's GraphQL API, as `fetch` received it. */
+function graphqlRequest(input: string | URL | Request, init?: RequestInit) {
+  const url = new URL(String(input));
+  const param = (name: string) =>
+    JSON.parse(url.searchParams.get(name) ?? "null") as Record<string, unknown>;
+  return {
+    endpoint: url.origin + url.pathname,
+    operationName: url.searchParams.get("operationName"),
+    variables: param("variables"),
+    extensions: param("extensions"),
+    headers: new Headers(init?.headers),
+  };
+}
+
+const isGraphql = (input: string | URL | Request) =>
+  String(input).startsWith("https://web.np.playstation.com/api/graphql/");
+
 const productEntity = {
   __typename: "Product",
   id: "UP0000-PPSA00000_00-EXAMPLE",
@@ -38,29 +55,72 @@ const productEntity = {
   ],
 };
 
-test("getCategoryGrid resolves products from the embedded Apollo state", async () => {
-  globalThis.fetch = async () =>
-    storePage({
-      props: {
-        apolloState: {
-          "CategoryGrid:cat-1:en-us:0:24": {
-            __typename: "CategoryGrid",
-            pageInfo: { totalCount: 321 },
-            products: [{ __ref: "Product:UP0000-PPSA00000_00-EXAMPLE" }],
-          },
-          "Product:UP0000-PPSA00000_00-EXAMPLE": productEntity,
+test("getCategoryGrid reads a page of a category from the store's GraphQL API", async () => {
+  const requests: ReturnType<typeof graphqlRequest>[] = [];
+  globalThis.fetch = async (input, init) => {
+    requests.push(graphqlRequest(input, init));
+    return Response.json({
+      data: {
+        categoryGridRetrieve: {
+          __typename: "CategoryGrid",
+          pageInfo: { totalCount: 321, offset: 24, size: 24, isLast: false },
+          products: [productEntity, { __typename: "Product", name: "No id" }],
+          concepts: null,
         },
       },
     });
+  };
 
-  const store = new PsnStore("en-us");
-  const grid = await store.getCategoryGrid("cat-1", 1);
-  assert.equal(grid.totalCount, 321);
-  assert.equal(grid.categoryName, "All deals");
-  assert.equal(grid.items.length, 1);
-  assert.equal(grid.items[0].name, "Example Game");
-  assert.equal(grid.items[0].price?.discountText, "-67%");
-  assert.equal(grid.items[0].imageUrl, "https://img.example/master.png");
+  const store = new PsnStore("de-de");
+  const grid = await store.getCategoryGrid("cat-1", 2);
+
+  assert.deepEqual(grid, {
+    categoryId: "cat-1",
+    page: 2,
+    pageSize: 24,
+    totalCount: 321,
+    items: [
+      {
+        productId: "UP0000-PPSA00000_00-EXAMPLE",
+        name: "Example Game",
+        type: "FULL_GAME",
+        platforms: ["PS5"],
+        price: {
+          basePrice: "$59.99",
+          discountedPrice: "$19.79",
+          discountText: "-67%",
+          isFree: false,
+          isTiedToSubscription: undefined,
+        },
+        imageUrl: "https://img.example/master.png",
+      },
+    ],
+  });
+  assert.equal(requests.length, 1);
+  const [request] = requests;
+  assert.equal(
+    request.endpoint,
+    "https://web.np.playstation.com/api/graphql/v1/op",
+  );
+  assert.equal(request.operationName, "categoryGridRetrieve");
+  assert.deepEqual(request.variables, {
+    id: "cat-1",
+    pageArgs: { size: 24, offset: 24 },
+    sortBy: null,
+    filterBy: [],
+    facetOptions: [],
+  });
+  assert.deepEqual(request.extensions, {
+    persistedQuery: {
+      version: 1,
+      sha256Hash:
+        "88c0b9a1273c6d320c51cd73e390924e21ae28bf09f01cde8b84b1034b16cd03",
+    },
+  });
+  // The locale header selects the region; the other satisfies Apollo's CSRF check.
+  assert.equal(request.headers.get("x-psn-store-locale-override"), "de-de");
+  assert.equal(request.headers.get("apollo-require-preflight"), "true");
+  assert.equal(request.headers.has("authorization"), false);
 });
 
 test("getProduct parses the star-rating micro-frontend payload", async () => {
@@ -223,41 +283,67 @@ test("getProduct omits the rating when the micro-frontend payload is absent", as
   assert.equal(product.starRating, undefined);
 });
 
-test("search returns products from the server-rendered results", async () => {
-  globalThis.fetch = async () =>
-    storePage({
-      props: {
-        apolloState: {
-          "Product:UP0000-PPSA00000_00-EXAMPLE": productEntity,
-          "Concept:123": {
-            __typename: "Concept",
-            id: "123",
-            name: "Ignored Concept",
-          },
+test("search returns the products in the store's search results", async () => {
+  const requests: ReturnType<typeof graphqlRequest>[] = [];
+  globalThis.fetch = async (input, init) => {
+    requests.push(graphqlRequest(input, init));
+    return Response.json({
+      data: {
+        universalSearch: {
+          __typename: "UniversalSearchResponse",
+          pageInfo: { totalCount: 2, offset: 0, size: 24, isLast: true },
+          results: [
+            productEntity,
+            // A game listed before it has a product to buy.
+            { __typename: "Concept", id: "123", name: "Ignored Concept" },
+          ],
         },
       },
     });
+  };
 
   const store = new PsnStore("en-us");
-  const results = await store.search("example");
+  const results = await store.search("example game");
+
   assert.equal(results.length, 1);
   assert.equal(results[0].productId, "UP0000-PPSA00000_00-EXAMPLE");
+  assert.equal(results[0].price?.discountedPrice, "$19.79");
+  const [request] = requests;
+  assert.equal(request.operationName, "getSearchResults");
+  assert.deepEqual(request.variables, {
+    searchTerm: "example game",
+    pageSize: 24,
+    pageOffset: 0,
+    nextCursor: "",
+  });
+  assert.deepEqual(request.extensions, {
+    persistedQuery: {
+      version: 1,
+      sha256Hash:
+        "4df6284f982e57bec70f23c77e2c219dc792eb19af7fb3d3a81767aa3f1958aa",
+    },
+  });
+  assert.equal(request.headers.get("x-psn-store-locale-override"), "en-us");
 });
 
-test("fetchNextData requests the configured locale", async () => {
+test("search returns an empty list when nothing matches", async () => {
+  globalThis.fetch = async () =>
+    Response.json({ data: { universalSearch: { results: [] } } });
+
+  assert.deepEqual(await new PsnStore().search("zzzz"), []);
+});
+
+test("getProduct requests the product page for the configured locale", async () => {
   let requestedUrl = "";
   globalThis.fetch = async (input) => {
     requestedUrl = String(input);
     return storePage({
-      props: { apolloState: { "Product:P": productEntity } },
+      props: { apolloState: { "Product:P": { ...productEntity, id: "P" } } },
     });
   };
 
-  await new PsnStore("de-de").search("elden ring");
-  assert.match(
-    requestedUrl,
-    /store\.playstation\.com\/de-de\/search\/elden%20ring$/,
-  );
+  await new PsnStore("de-de").getProduct("P");
+  assert.equal(requestedUrl, "https://store.playstation.com/de-de/product/P");
 });
 
 test("a missing __NEXT_DATA__ blob raises a 'layout may have changed' error", async () => {
@@ -268,7 +354,7 @@ test("a missing __NEXT_DATA__ blob raises a 'layout may have changed' error", as
     });
 
   const store = new PsnStore("en-us");
-  await assert.rejects(store.search("anything"), (error: unknown) => {
+  await assert.rejects(store.getProduct("anything"), (error: unknown) => {
     assert.ok(error instanceof PsnStoreError);
     assert.match(error.message, /store layout may have changed/);
     return true;
@@ -279,45 +365,93 @@ test("a non-OK store response raises a PsnStoreError carrying the status", async
   globalThis.fetch = async () => new Response("nope", { status: 503 });
 
   const store = new PsnStore("en-us");
-  await assert.rejects(store.getCategoryGrid("cat-1", 1), (error: unknown) => {
-    assert.ok(error instanceof PsnStoreError);
-    assert.equal(error.status, 503);
-    return true;
-  });
+  for (const request of [
+    () => store.getCategoryGrid("cat-1", 1),
+    () => store.search("anything"),
+    () => store.getProduct("anything"),
+  ]) {
+    await assert.rejects(request(), (error: unknown) => {
+      assert.ok(error instanceof PsnStoreError);
+      assert.equal(error.status, 503);
+      return true;
+    });
+  }
+});
+
+test("getCategoryGrid reports the store's own reason for a failed query", async () => {
+  // GraphQL reports an unknown category, or a page past the end, with HTTP 200.
+  globalThis.fetch = async () =>
+    Response.json({
+      errors: [
+        { message: "Category ID cat-1 was not found" },
+        { message: "" },
+        {},
+      ],
+      data: { categoryGridRetrieve: null },
+    });
+
+  await assert.rejects(
+    new PsnStore().getCategoryGrid("cat-1", 1),
+    (error: unknown) => {
+      assert.ok(error instanceof PsnStoreError);
+      assert.equal(
+        error.message,
+        "PlayStation Store categoryGridRetrieve query failed: " +
+          "Category ID cat-1 was not found",
+      );
+      assert.equal(error.status, undefined);
+      return true;
+    },
+  );
+});
+
+test("a query hash the store has retired is reported as needing an update", async () => {
+  globalThis.fetch = async () =>
+    Response.json({ message: "Query 88c0 not whitelisted" }, { status: 400 });
+
+  for (const request of [
+    () => new PsnStore().getCategoryGrid("cat-1", 1),
+    () => new PsnStore().search("anything"),
+  ]) {
+    await assert.rejects(request(), (error: unknown) => {
+      assert.ok(error instanceof PsnStoreError);
+      assert.equal(error.status, 400);
+      assert.match(
+        error.message,
+        /failed with HTTP 400: Query 88c0 not whitelisted\. The store has changed this query, so psn-mcp needs updating\.$/,
+      );
+      return true;
+    });
+  }
 });
 
 test("getCategoryGrid errors clearly when no grid is present", async () => {
-  globalThis.fetch = async () => storePage({ props: { apolloState: {} } });
+  globalThis.fetch = async () =>
+    Response.json({ data: { categoryGridRetrieve: null } });
 
   const store = new PsnStore("en-us");
   await assert.rejects(
     store.getCategoryGrid("cat-1", 1),
     /No category grid found/,
   );
+
+  globalThis.fetch = async () => Response.json({});
+  await assert.rejects(
+    store.getCategoryGrid("cat-1", 1),
+    /categoryGridRetrieve query returned no data/,
+  );
 });
 
 test("getDeals enriches items with star ratings and tolerates rating failures", async () => {
-  const gridPage = {
-    props: {
-      apolloState: {
-        "CategoryGrid:cat-1:en-us:0:24": {
-          __typename: "CategoryGrid",
-          pageInfo: { totalCount: 2 },
-          products: [
-            { __ref: "Product:HAS-RATING" },
-            { __ref: "Product:NO-RATING" },
-          ],
-        },
-        "Product:HAS-RATING": {
-          ...productEntity,
-          id: "HAS-RATING",
-          name: "Rated Game",
-        },
-        "Product:NO-RATING": {
-          ...productEntity,
-          id: "NO-RATING",
-          name: "Unrated Game",
-        },
+  const grid = {
+    data: {
+      categoryGridRetrieve: {
+        __typename: "CategoryGrid",
+        pageInfo: { totalCount: 2 },
+        products: [
+          { ...productEntity, id: "HAS-RATING", name: "Rated Game" },
+          { ...productEntity, id: "NO-RATING", name: "Unrated Game" },
+        ],
       },
     },
   };
@@ -350,7 +484,7 @@ test("getDeals enriches items with star ratings and tolerates rating failures", 
 
   globalThis.fetch = async (input) => {
     const url = String(input);
-    if (url.includes("/category/")) return storePage(gridPage);
+    if (isGraphql(input)) return Response.json(grid);
     if (url.includes("/product/HAS-RATING")) return storePage(ratedProduct);
     // The second product's page fails; getDeals should keep the deal anyway.
     return new Response("boom", { status: 500 });

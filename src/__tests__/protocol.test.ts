@@ -24,6 +24,7 @@ const EXPECTED_TOOLS = [
   "psn_get_friends",
   "psn_get_presence",
   "psn_get_friends_presence",
+  "psn_find_game",
   "psn_get_trophy_summary",
   "psn_get_trophy_titles",
   "psn_get_title_trophies",
@@ -482,6 +483,199 @@ test("trophy-progress tool defaults to unearned trophies and validates inputs", 
     ]) {
       const result = await callTool(invalid);
       assert.equal(result.isError, true);
+    }
+    assert.deepEqual(calls, [], "invalid input must not call PSN");
+  } finally {
+    await handle.close();
+  }
+});
+
+test("profile tool looks up the authenticated account by default", async () => {
+  const calls: unknown[][] = [];
+  const psn = {
+    resolveAccountId: async (user: string) => user,
+    getProfile: async (...args: unknown[]) => {
+      calls.push(args);
+      return { onlineId: "Some_Player" };
+    },
+  } as unknown as PsnApi;
+  const transport = new TestTransport();
+  const handle = serveStdio(() => buildTestServer(psn), { transport });
+  let id = 0;
+  const callTool = async (args: Record<string, unknown>) =>
+    resultOf(
+      await transport.request({
+        jsonrpc: "2.0",
+        id: ++id,
+        method: "tools/call",
+        params: {
+          name: "psn_get_profile",
+          arguments: args,
+          _meta: {
+            [PROTOCOL_VERSION_META_KEY]: "2026-07-28",
+            [CLIENT_INFO_META_KEY]: { name: "profile-test", version: "1.0.0" },
+            [CLIENT_CAPABILITIES_META_KEY]: {},
+          },
+        },
+      } as JSONRPCMessage),
+    );
+
+  try {
+    await transport.started;
+    const result = await callTool({});
+    assert.deepEqual(
+      JSON.parse((result.content as Array<{ text: string }>)[0].text),
+      { onlineId: "Some_Player" },
+    );
+    await callTool({ user: "Other_Player" });
+    assert.deepEqual(calls, [["me"], ["Other_Player"]]);
+
+    assert.equal((await callTool({ user: 5 })).isError, true);
+    assert.equal(calls.length, 2, "invalid input must not call PSN");
+  } finally {
+    await handle.close();
+  }
+});
+
+test("find-game tool searches the authenticated account by default and validates inputs", async () => {
+  const calls: unknown[][] = [];
+  const psn = {
+    resolveAccountId: async (user: string) => user,
+    getAllPlayedGames: async (...args: unknown[]) => {
+      calls.push(["getAllPlayedGames", ...args]);
+      return [
+        {
+          titleId: "PPSA00001_00",
+          name: "Example Game",
+          localizedName: "Example Game",
+          imageUrl: "https://example.test/game.png",
+          category: "ps5_native_game",
+          playCount: 4,
+          playDuration: "PT12H30M",
+          lastPlayedDateTime: "2026-12-01T10:00:00Z",
+        },
+        { titleId: "PPSA00002_00", name: "Other Game", category: "ps4_game" },
+      ];
+    },
+    getAllTrophyTitles: async (...args: unknown[]) => {
+      calls.push(["getAllTrophyTitles", ...args]);
+      return [
+        {
+          npServiceName: "trophy2",
+          npCommunicationId: "NPWR00001_00",
+          trophyTitleName: "Example Game",
+          trophyTitleIconUrl: "https://example.test/trophies.png",
+          trophyTitlePlatform: "PS5",
+          hasTrophyGroups: false,
+          definedTrophies: { bronze: 1, silver: 0, gold: 1, platinum: 0 },
+          progress: 50,
+          earnedTrophies: { bronze: 1, silver: 0, gold: 0, platinum: 0 },
+          lastUpdatedDateTime: "2026-12-01T11:00:00Z",
+        },
+      ];
+    },
+    getTrophySetsByTitleId: async (...args: unknown[]) => {
+      calls.push(["getTrophySetsByTitleId", ...args]);
+      return new Map([
+        [
+          "PPSA00001_00",
+          [
+            {
+              npServiceName: "trophy2",
+              npCommunicationId: "NPWR00001_00",
+              trophyTitleName: "Example Game",
+            },
+          ],
+        ],
+      ]);
+    },
+  } as unknown as PsnApi;
+  const transport = new TestTransport();
+  const handle = serveStdio(() => buildTestServer(psn), { transport });
+  let id = 0;
+  const callTool = async (args: Record<string, unknown>) =>
+    resultOf(
+      await transport.request({
+        jsonrpc: "2.0",
+        id: ++id,
+        method: "tools/call",
+        params: {
+          name: "psn_find_game",
+          arguments: args,
+          _meta: {
+            [PROTOCOL_VERSION_META_KEY]: "2026-07-28",
+            [CLIENT_INFO_META_KEY]: { name: "find-test", version: "1.0.0" },
+            [CLIENT_CAPABILITIES_META_KEY]: {},
+          },
+        },
+      } as JSONRPCMessage),
+    );
+
+  try {
+    await transport.started;
+    const result = await callTool({ query: "example" });
+    assert.deepEqual(calls, [
+      ["getAllPlayedGames", "me"],
+      ["getAllTrophyTitles", "me"],
+      ["getTrophySetsByTitleId", "me", ["PPSA00001_00"]],
+    ]);
+    assert.deepEqual(
+      JSON.parse((result.content as Array<{ text: string }>)[0].text),
+      {
+        query: "example",
+        games: [
+          {
+            name: "Example Game",
+            titleId: "PPSA00001_00",
+            category: "ps5_native_game",
+            playDuration: "PT12H30M",
+            playCount: 4,
+            lastPlayedDateTime: "2026-12-01T10:00:00Z",
+            trophySets: [
+              {
+                npCommunicationId: "NPWR00001_00",
+                npServiceName: "trophy2",
+                trophyTitleName: "Example Game",
+                trophyTitlePlatform: "PS5",
+                progress: 50,
+                earnedTrophies: { bronze: 1, silver: 0, gold: 0, platinum: 0 },
+                definedTrophies: { bronze: 1, silver: 0, gold: 1, platinum: 0 },
+                lastUpdatedDateTime: "2026-12-01T11:00:00Z",
+              },
+            ],
+          },
+        ],
+        truncated: false,
+        playedGamesChecked: 2,
+        trophyTitlesChecked: 1,
+      },
+    );
+
+    // The default limit of 10 applies; a limit of 1 leaves a match out.
+    const limited = await callTool({ user: "123", query: "game", limit: 1 });
+    const { games, truncated } = JSON.parse(
+      (limited.content as Array<{ text: string }>)[0].text,
+    );
+    assert.equal(games.length, 1);
+    assert.equal(truncated, true);
+    assert.deepEqual(calls.slice(3, 5), [
+      ["getAllPlayedGames", "123"],
+      ["getAllTrophyTitles", "123"],
+    ]);
+
+    calls.length = 0;
+    for (const invalid of [
+      {},
+      { query: "" },
+      { query: "?!" },
+      { query: 7 },
+      { query: "example", limit: 0 },
+      { query: "example", limit: 51 },
+      { query: "example", limit: 2.5 },
+      { query: "example", user: 5 },
+    ]) {
+      const result = await callTool(invalid);
+      assert.equal(result.isError, true, JSON.stringify(invalid));
     }
     assert.deepEqual(calls, [], "invalid input must not call PSN");
   } finally {

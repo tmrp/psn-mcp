@@ -41,6 +41,28 @@ interface TokenResponse {
   scope: string;
 }
 
+/**
+ * The numeric account id PSN puts in an access token, or undefined if the
+ * token is not a JWT carrying one.
+ */
+export function accountIdFromAccessToken(
+  accessToken: string,
+): string | undefined {
+  const payload = accessToken.split(".")[1];
+  if (!payload) return undefined;
+  try {
+    const claims = JSON.parse(
+      Buffer.from(payload, "base64url").toString("utf8"),
+    ) as { account_id?: unknown };
+    const accountId = claims?.account_id;
+    return typeof accountId === "string" && /^\d+$/.test(accountId)
+      ? accountId
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Exchange an NPSSO token for an OAuth authorization code. */
 async function exchangeNpssoForCode(npsso: string): Promise<string> {
   const params = new URLSearchParams({
