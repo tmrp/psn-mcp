@@ -3,6 +3,7 @@ import { PsnApiError, type PsnHttpClient } from "./http.js";
 import type {
   BasicPresence,
   FriendsResponse,
+  GameTrophyTitle,
   GameTrophyTitlesResponse,
   PlayedGame,
   PlayedGamesResponse,
@@ -12,6 +13,7 @@ import type {
   TrophiesResponse,
   TrophyGroupsResponse,
   TrophySummary,
+  TrophyTitle,
   TrophyTitlesResponse,
   UniversalSearchResponse,
   UserProfile,
@@ -75,6 +77,44 @@ async function allTrophyPages(
     nextOffset = page.nextOffset;
   }
   return { ...first, trophies };
+}
+
+/** Games requested per page when reading a whole play history: PSN's maximum. */
+const PLAYED_GAMES_PAGE_SIZE = 200;
+/** Trophy titles requested per page when reading a whole trophy list. */
+const TROPHY_TITLES_PAGE_SIZE = 800;
+/** PSN takes at most this many title ids in one trophy set lookup. */
+const TROPHY_SET_LOOKUP_BATCH_SIZE = 5;
+/** Trophy set lookups in flight at once. */
+const TROPHY_SET_LOOKUP_CONCURRENCY = 4;
+
+interface ListPage<T> {
+  items: T[];
+  totalItemCount?: number;
+  nextOffset?: number;
+}
+
+/**
+ * Reads every page of an offset-paginated list. PSN leaves `nextOffset` off
+ * the last page, and off every page of some lists, so the number of items
+ * read stands in for a missing one.
+ */
+async function allListPages<T>(
+  fetchPage: (offset: number) => Promise<ListPage<T>>,
+): Promise<T[]> {
+  const items: T[] = [];
+  let offset = 0;
+  while (true) {
+    const page = await fetchPage(offset);
+    items.push(...page.items);
+    const nextOffset = page.nextOffset ?? offset + page.items.length;
+    // An offset that does not advance would fetch the same page forever.
+    if (page.items.length === 0 || nextOffset <= offset) break;
+    if (page.totalItemCount !== undefined && nextOffset >= page.totalItemCount)
+      break;
+    offset = nextOffset;
+  }
+  return items;
 }
 
 interface PurchasedGamesGraphqlResponse {
@@ -258,6 +298,18 @@ export class PsnApi {
     );
   }
 
+  /** Every game a user has trophies in, across all pages. */
+  getAllTrophyTitles(accountId: string): Promise<TrophyTitle[]> {
+    return allListPages(async (offset) => {
+      const page = await this.getTrophyTitles(
+        accountId,
+        TROPHY_TITLES_PAGE_SIZE,
+        offset,
+      );
+      return { ...page, items: page?.trophyTitles ?? [] };
+    });
+  }
+
   /** Trophy definitions for a title (names, descriptions, types). */
   getTitleTrophies(
     npCommunicationId: string,
@@ -353,6 +405,51 @@ export class PsnApi {
       `/trophy/v1/users/${encodeURIComponent(accountId)}/titles/trophyTitles`,
       { query: { npTitleIds: npTitleIds.join(",") } },
     );
+  }
+
+  /**
+   * The trophy sets behind any number of game title ids, keyed by title id. A
+   * game with no trophies maps to an empty list; a title id PSN will not
+   * report on is absent from the map.
+   *
+   * One title id PSN does not know fails its whole batch, so the ids of a
+   * rejected batch are looked up one at a time.
+   */
+  async getTrophySetsByTitleId(
+    accountId: string,
+    npTitleIds: readonly string[],
+  ): Promise<Map<string, GameTrophyTitle[]>> {
+    const sets = new Map<string, GameTrophyTitle[]>();
+    const lookUp = async (ids: readonly string[]) => {
+      const response = await this.getGameTrophyTitles(accountId, ids);
+      for (const title of response?.titles ?? []) {
+        sets.set(title.npTitleId, title.trophyTitles ?? []);
+      }
+    };
+    /** Whether the lookup succeeded; throws what would fail every request. */
+    const tryLookUp = async (ids: readonly string[]) => {
+      try {
+        await lookUp(ids);
+        return true;
+      } catch (error) {
+        if (!isAccountSpecificError(error)) throw error;
+        return false;
+      }
+    };
+
+    const batches: string[][] = [];
+    for (let i = 0; i < npTitleIds.length; i += TROPHY_SET_LOOKUP_BATCH_SIZE) {
+      batches.push(npTitleIds.slice(i, i + TROPHY_SET_LOOKUP_BATCH_SIZE));
+    }
+    await mapWithConcurrency(
+      batches,
+      TROPHY_SET_LOOKUP_CONCURRENCY,
+      async (batch) => {
+        if ((await tryLookUp(batch)) || batch.length === 1) return;
+        for (const id of batch) await tryLookUp([id]);
+      },
+    );
+    return sets;
   }
 
   // ---- Game library ------------------------------------------------------
@@ -573,5 +670,17 @@ export class PsnApi {
         },
       },
     );
+  }
+
+  /** Every game in a user's play history, across all pages. */
+  getAllPlayedGames(accountId: string): Promise<PlayedGame[]> {
+    return allListPages(async (offset) => {
+      const page = await this.getPlayedGames(
+        accountId,
+        PLAYED_GAMES_PAGE_SIZE,
+        offset,
+      );
+      return { ...page, items: page?.titles ?? [] };
+    });
   }
 }

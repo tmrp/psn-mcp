@@ -324,3 +324,233 @@ test("getAllTitleTrophies stops when nextOffset fails to advance", async () => {
   assert.equal(requests, 2);
   assert.equal(result.trophies.length, 2);
 });
+
+/** A game list endpoint serving `total` entries under `key`, `pageSize` at a time. */
+function pagedList(
+  key: "titles" | "trophyTitles",
+  total: number,
+  pageSize: number,
+  { reportNextOffset = true, reportTotal = true } = {},
+) {
+  const calls: Array<{ path: string; query: Record<string, unknown> }> = [];
+  const api = apiWithStub((path, options) => {
+    const { query } = options as { query: Record<string, unknown> };
+    calls.push({ path, query });
+    const offset = query.offset as number;
+    const end = Math.min(
+      offset + Math.min(pageSize, query.limit as number),
+      total,
+    );
+    return {
+      [key]: Array.from({ length: Math.max(end - offset, 0) }, (_, i) => ({
+        titleId: `GAME${offset + i}`,
+      })),
+      ...(reportTotal ? { totalItemCount: total } : {}),
+      ...(reportNextOffset && end < total ? { nextOffset: end } : {}),
+    };
+  });
+  return { api, calls };
+}
+
+test("getAllPlayedGames reads every page of a play history, 200 games at a time", async () => {
+  const { api, calls } = pagedList("titles", 450, 200);
+
+  const games = await api.getAllPlayedGames("42");
+
+  assert.deepEqual(
+    games.map((game) => game.titleId),
+    Array.from({ length: 450 }, (_, i) => `GAME${i}`),
+  );
+  assert.deepEqual(calls, [
+    {
+      path: "/gamelist/v2/users/42/titles",
+      query: {
+        categories: "ps4_game,ps5_native_game,pspc_game",
+        limit: 200,
+        offset: 0,
+      },
+    },
+    {
+      path: "/gamelist/v2/users/42/titles",
+      query: {
+        categories: "ps4_game,ps5_native_game,pspc_game",
+        limit: 200,
+        offset: 200,
+      },
+    },
+    {
+      path: "/gamelist/v2/users/42/titles",
+      query: {
+        categories: "ps4_game,ps5_native_game,pspc_game",
+        limit: 200,
+        offset: 400,
+      },
+    },
+  ]);
+});
+
+test("getAllPlayedGames pages by the games read when PSN reports no nextOffset", async () => {
+  const { api, calls } = pagedList("titles", 450, 200, {
+    reportNextOffset: false,
+  });
+
+  const games = await api.getAllPlayedGames("me");
+
+  assert.equal(games.length, 450);
+  assert.deepEqual(
+    calls.map((call) => call.query.offset),
+    [0, 200, 400],
+  );
+});
+
+test("getAllPlayedGames stops at an empty page when PSN reports no total", async () => {
+  const { api, calls } = pagedList("titles", 400, 200, {
+    reportNextOffset: false,
+    reportTotal: false,
+  });
+
+  const games = await api.getAllPlayedGames("me");
+
+  assert.equal(games.length, 400);
+  assert.deepEqual(
+    calls.map((call) => call.query.offset),
+    [0, 200, 400],
+  );
+});
+
+test("getAllPlayedGames reads a list PSN returns nothing for as empty", async () => {
+  const api = apiWithStub(() => ({}));
+  assert.deepEqual(await api.getAllPlayedGames("42"), []);
+});
+
+test("getAllTrophyTitles follows nextOffset through a trophy list, 800 titles at a time", async () => {
+  const { api, calls } = pagedList("trophyTitles", 1000, 800);
+
+  const titles = await api.getAllTrophyTitles("42");
+
+  assert.equal(titles.length, 1000);
+  assert.deepEqual(calls, [
+    {
+      path: "/trophy/v1/users/42/trophyTitles",
+      query: { limit: 800, offset: 0 },
+    },
+    {
+      path: "/trophy/v1/users/42/trophyTitles",
+      query: { limit: 800, offset: 800 },
+    },
+  ]);
+});
+
+test("getAllTrophyTitles follows the offsets PSN reports when it serves smaller pages", async () => {
+  const { api, calls } = pagedList("trophyTitles", 250, 100);
+
+  const titles = await api.getAllTrophyTitles("me");
+
+  assert.equal(titles.length, 250);
+  assert.deepEqual(
+    calls.map((call) => call.query.offset),
+    [0, 100, 200],
+  );
+});
+
+test("getAllTrophyTitles stops when nextOffset fails to advance", async () => {
+  let requests = 0;
+  const api = apiWithStub(() => {
+    requests++;
+    return {
+      trophyTitles: [{ npCommunicationId: `NPWR${requests}` }],
+      totalItemCount: 99,
+      nextOffset: 1,
+    };
+  });
+
+  const titles = await api.getAllTrophyTitles("me");
+
+  assert.equal(requests, 2);
+  assert.equal(titles.length, 2);
+});
+
+const TROPHY_SET_LOOKUP_PATH = "/trophy/v1/users/42/titles/trophyTitles";
+
+/** A title id lookup that answers for each requested id, unless it is in `unknown`. */
+function trophySetLookup(unknown: string[] = []) {
+  const requests: string[] = [];
+  const api = apiWithStub((path, options) => {
+    assert.equal(path, TROPHY_SET_LOOKUP_PATH);
+    const { npTitleIds } = (options as { query: { npTitleIds: string } }).query;
+    requests.push(npTitleIds);
+    const ids = npTitleIds.split(",");
+    if (ids.some((id) => unknown.includes(id))) {
+      throw new PsnApiError("Resource not found", 404);
+    }
+    return {
+      // PSN answers in its own order.
+      titles: ids.reverse().map((id) => ({
+        npTitleId: id,
+        trophyTitles:
+          id === "NOTROPHIES"
+            ? []
+            : [{ npCommunicationId: `SET_${id}`, npServiceName: "trophy2" }],
+      })),
+    };
+  });
+  return { api, requests };
+}
+
+test("getTrophySetsByTitleId looks title ids up five at a time, keyed by title id", async () => {
+  const { api, requests } = trophySetLookup();
+  const ids = ["A", "B", "C", "D", "E", "NOTROPHIES", "G"];
+
+  const sets = await api.getTrophySetsByTitleId("42", ids);
+
+  assert.deepEqual(requests.sort(), ["A,B,C,D,E", "NOTROPHIES,G"]);
+  assert.deepEqual(
+    Object.fromEntries(sets),
+    Object.fromEntries(
+      ids.map((id) => [
+        id,
+        id === "NOTROPHIES"
+          ? []
+          : [{ npCommunicationId: `SET_${id}`, npServiceName: "trophy2" }],
+      ]),
+    ),
+  );
+});
+
+test("getTrophySetsByTitleId makes no request for an empty list", async () => {
+  assert.equal((await noNetwork.getTrophySetsByTitleId("42", [])).size, 0);
+});
+
+test("getTrophySetsByTitleId looks a rejected batch up one title id at a time", async () => {
+  const { api, requests } = trophySetLookup(["B"]);
+
+  const sets = await api.getTrophySetsByTitleId("42", ["A", "B", "C"]);
+
+  assert.deepEqual(requests, ["A,B,C", "A", "B", "C"]);
+  assert.deepEqual([...sets.keys()], ["A", "C"]);
+});
+
+test("getTrophySetsByTitleId leaves out a lone title id PSN does not know", async () => {
+  const { api, requests } = trophySetLookup(["A"]);
+
+  const sets = await api.getTrophySetsByTitleId("42", ["A"]);
+
+  assert.deepEqual(requests, ["A"]);
+  assert.equal(sets.size, 0);
+});
+
+test("getTrophySetsByTitleId fails on errors that affect every request", async () => {
+  for (const status of [401, 429, 503]) {
+    const requests: string[] = [];
+    const api = apiWithStub((_path, options) => {
+      requests.push(
+        (options as { query: { npTitleIds: string } }).query.npTitleIds,
+      );
+      throw new PsnApiError(`HTTP ${status}`, status);
+    });
+    await assert.rejects(api.getTrophySetsByTitleId("42", ["A", "B"]), {
+      status,
+    });
+    assert.deepEqual(requests, ["A,B"], `HTTP ${status}`);
+  }
+});

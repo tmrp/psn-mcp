@@ -12,7 +12,13 @@ import { mapWithConcurrency } from "./psn/concurrency.js";
 import { credentialsPath, saveStoredNpsso } from "./psn/credentials.js";
 import { PsnApiError } from "./psn/http.js";
 import { ALL_DEALS_CATEGORY_ID, type PsnStore } from "./psn/store.js";
-import type { BasicPresence, Trophy, TrophyCounts } from "./psn/types.js";
+import type {
+  BasicPresence,
+  GameTrophyTitle,
+  Trophy,
+  TrophyCounts,
+  TrophyTitle,
+} from "./psn/types.js";
 
 /**
  * How many friend profiles to resolve at once. The friends endpoint returns
@@ -302,6 +308,274 @@ export async function getTrophyProgress(
   };
 }
 
+/**
+ * A game name reduced to lowercase words for matching, without accents,
+ * trademark signs, or punctuation: "Marvel’s Spider-Man™ 2" becomes
+ * "marvels spider man 2".
+ */
+function normalizeGameName(name: string): string {
+  return (
+    name
+      // Removed first: compatibility normalization spells "™" out as "TM".
+      .replace(/[™℠®©]/g, " ")
+      .replace(/&/g, " and ")
+      .normalize("NFKD")
+      .toLowerCase()
+      // Accents, and apostrophes so that "Marvel's" stays one word.
+      .replace(/[\p{M}'’‘`]/gu, "")
+      .replace(/[^\p{L}\p{N}]+/gu, " ")
+      .trim()
+  );
+}
+
+interface GameQuery {
+  /** The normalized query, e.g. "spider man 2". */
+  words: string;
+  tokens: string[];
+  /** The query without spaces, so "spiderman" finds "Spider-Man". */
+  squashed: string;
+}
+
+/**
+ * How well a name matches a query; lower is better, undefined is no match.
+ * 0: the name is the query. 1: the name contains it as a phrase. 2: the name
+ * contains each of its words somewhere.
+ */
+function matchRank(
+  name: string | undefined,
+  query: GameQuery,
+): number | undefined {
+  if (!name) return undefined;
+  const words = normalizeGameName(name);
+  const squashed = words.replaceAll(" ", "");
+  if (squashed === query.squashed) return 0;
+  if (` ${words} `.includes(` ${query.words} `)) return 1;
+  if (
+    query.tokens.every((token) => words.includes(token)) ||
+    squashed.includes(query.squashed)
+  ) {
+    return 2;
+  }
+  return undefined;
+}
+
+/** The best rank among several names for one game; undefined if none match. */
+function bestRank(
+  names: ReadonlyArray<string | undefined>,
+  query: GameQuery,
+): number | undefined {
+  const ranks = names
+    .map((name) => matchRank(name, query))
+    .filter((rank) => rank !== undefined);
+  return ranks.length > 0 ? Math.min(...ranks) : undefined;
+}
+
+function timestamp(dateTime: string | undefined): number {
+  const time = Date.parse(dateTime ?? "");
+  return Number.isNaN(time) ? 0 : time;
+}
+
+/** Drops properties PSN did not report, so absent fields stay absent. */
+function withoutUndefined<T extends object>(value: T): T {
+  return Object.fromEntries(
+    Object.entries(value).filter(([, property]) => property !== undefined),
+  ) as T;
+}
+
+/** The ids the trophy tools take for a trophy set, with the user's progress. */
+function trophySetSummary(set: TrophyTitle | GameTrophyTitle) {
+  return withoutUndefined({
+    npCommunicationId: set.npCommunicationId,
+    npServiceName: set.npServiceName,
+    trophyTitleName: set.trophyTitleName,
+    trophyTitlePlatform:
+      "trophyTitlePlatform" in set ? set.trophyTitlePlatform : undefined,
+    progress: set.progress,
+    earnedTrophies: set.earnedTrophies,
+    definedTrophies: set.definedTrophies,
+    lastUpdatedDateTime: set.lastUpdatedDateTime,
+  });
+}
+
+function unavailable(what: string, reason: unknown): string {
+  return `${what} unavailable: ${reason instanceof Error ? reason.message : String(reason)}`;
+}
+
+export interface FindGamesOptions {
+  query: string;
+  limit: number;
+}
+
+/** A game found by name: play history fields, trophy sets, or both. */
+export interface FoundGame {
+  name: string;
+  localizedName?: string;
+  titleId?: string;
+  category?: string;
+  playDuration?: string;
+  playCount?: number;
+  firstPlayedDateTime?: string;
+  lastPlayedDateTime?: string;
+  /** Absent when PSN would not say which trophy sets the game has. */
+  trophySets?: ReturnType<typeof trophySetSummary>[];
+}
+
+export interface FindGamesResult {
+  query: string;
+  games: FoundGame[];
+  /** Whether more games matched than `limit` allowed. */
+  truncated: boolean;
+  /** Entries searched in each list; absent for a list that could not be read. */
+  playedGamesChecked?: number;
+  trophyTitlesChecked?: number;
+  /** Why a list could not be read, when one could not. */
+  playedGamesError?: string;
+  trophyTitlesError?: string;
+}
+
+interface GameMatch {
+  rank: number;
+  lastActive: number;
+  game: FoundGame;
+}
+
+/** Best match first, then the most recently played. */
+function byRelevance(a: GameMatch, b: GameMatch): number {
+  return (
+    a.rank - b.rank ||
+    b.lastActive - a.lastActive ||
+    a.game.name.localeCompare(b.game.name)
+  );
+}
+
+type FindGamesApi = Pick<
+  PsnApi,
+  | "resolveAccountId"
+  | "getAllPlayedGames"
+  | "getAllTrophyTitles"
+  | "getTrophySetsByTitleId"
+>;
+
+/**
+ * Finds a user's games by name across their play history and trophy list, so
+ * a caller with only a name gets the ids the game-specific tools take.
+ *
+ * A played game carries its title id and play time, joined to its trophy sets
+ * through PSN's own title id lookup. A trophy set no returned played game
+ * maps to is listed on its own: a PS3 or Vita game, or one whose play history
+ * entry is hidden or named differently. Either list may be private; the other
+ * is still searched, and the failure is reported alongside the matches.
+ */
+export async function findGames(
+  psn: FindGamesApi,
+  user: string,
+  { query, limit }: FindGamesOptions,
+): Promise<FindGamesResult> {
+  const words = normalizeGameName(query);
+  if (!words) {
+    throw new Error("query must contain at least one letter or digit.");
+  }
+  const wanted: GameQuery = {
+    words,
+    tokens: words.split(" "),
+    squashed: words.replaceAll(" ", ""),
+  };
+
+  const accountId = await psn.resolveAccountId(user);
+  const [played, trophyTitles] = await Promise.allSettled([
+    psn.getAllPlayedGames(accountId),
+    psn.getAllTrophyTitles(accountId),
+  ]);
+  if (played.status === "rejected" && trophyTitles.status === "rejected") {
+    throw played.reason;
+  }
+  const playedGames = played.status === "fulfilled" ? played.value : [];
+  const trophySets =
+    trophyTitles.status === "fulfilled" ? trophyTitles.value : [];
+
+  const playedMatches = playedGames
+    .flatMap((game) => {
+      const rank = bestRank([game.name, game.localizedName], wanted);
+      if (rank === undefined) return [];
+      const lastActive = timestamp(game.lastPlayedDateTime);
+      return [{ rank, lastActive, game }];
+    })
+    .sort(byRelevance)
+    // Each played game returned costs a share of a trophy set lookup.
+    .slice(0, limit + 1);
+  const morePlayedMatches = playedMatches.length > limit;
+  if (morePlayedMatches) playedMatches.pop();
+
+  // With the trophy list unreadable, looking up each game's trophy sets would
+  // most likely fail the same way, at a request per game.
+  const setsByTitleId =
+    trophyTitles.status === "fulfilled"
+      ? await psn.getTrophySetsByTitleId(accountId, [
+          ...new Set(playedMatches.map(({ game }) => game.titleId)),
+        ])
+      : new Map<string, GameTrophyTitle[]>();
+  // The trophy list reports a set's platform; the title id lookup does not.
+  const listedSets = new Map(
+    trophySets.map((set) => [set.npCommunicationId, set]),
+  );
+  const joinedSetIds = new Set<string>();
+
+  const matches = playedMatches.map(({ rank, lastActive, game }): GameMatch => {
+    const sets = setsByTitleId
+      .get(game.titleId)
+      ?.map((set) => listedSets.get(set.npCommunicationId) ?? set);
+    for (const set of sets ?? []) joinedSetIds.add(set.npCommunicationId);
+    const setNames = (sets ?? []).map((set) => set.trophyTitleName);
+    return {
+      rank: Math.min(rank, bestRank(setNames, wanted) ?? rank),
+      lastActive: Math.max(
+        lastActive,
+        ...(sets ?? []).map((set) => timestamp(set.lastUpdatedDateTime)),
+      ),
+      game: withoutUndefined({
+        name: game.name,
+        localizedName:
+          game.localizedName === game.name ? undefined : game.localizedName,
+        titleId: game.titleId,
+        category: game.category,
+        playDuration: game.playDuration,
+        playCount: game.playCount,
+        firstPlayedDateTime: game.firstPlayedDateTime,
+        lastPlayedDateTime: game.lastPlayedDateTime,
+        trophySets: sets?.map(trophySetSummary),
+      }),
+    };
+  });
+
+  for (const set of trophySets) {
+    if (joinedSetIds.has(set.npCommunicationId)) continue;
+    const rank = matchRank(set.trophyTitleName, wanted);
+    if (rank === undefined) continue;
+    matches.push({
+      rank,
+      lastActive: timestamp(set.lastUpdatedDateTime),
+      game: { name: set.trophyTitleName, trophySets: [trophySetSummary(set)] },
+    });
+  }
+
+  return {
+    query,
+    games: matches
+      .sort(byRelevance)
+      .slice(0, limit)
+      .map(({ game }) => game),
+    truncated: morePlayedMatches || matches.length > limit,
+    ...(played.status === "fulfilled"
+      ? { playedGamesChecked: playedGames.length }
+      : { playedGamesError: unavailable("Play history", played.reason) }),
+    ...(trophyTitles.status === "fulfilled"
+      ? { trophyTitlesChecked: trophySets.length }
+      : {
+          trophyTitlesError: unavailable("Trophy list", trophyTitles.reason),
+        }),
+  };
+}
+
 const userParam = z
   .string()
   .describe(
@@ -312,7 +586,7 @@ const npServiceNameParam = z
   .enum(["trophy", "trophy2"])
   .describe(
     'Trophy service: "trophy2" for PS5/PS VR2 titles, "trophy" for PS4 and earlier. ' +
-      "Use the npServiceName reported by psn_get_trophy_titles.",
+      "Use the npServiceName reported by psn_find_game or psn_get_trophy_titles.",
   );
 
 function jsonResult(data: unknown) {
@@ -554,6 +828,39 @@ export function registerTools(
   );
 
   server.registerTool(
+    "psn_find_game",
+    {
+      title: "Find a game by name",
+      description:
+        "Find a game in a user's play history and trophy list by name, in one " +
+        "call. Each match carries the ids the game-specific tools take - its " +
+        "titleId, and the npCommunicationId and npServiceName of each of its " +
+        "trophy sets - along with play time and trophy progress. Prefer this over " +
+        "paging through psn_get_played_games or psn_get_trophy_titles to look a " +
+        "game up. Matching ignores case, accents, and punctuation, and needs " +
+        "every word of the query to appear in the name, so try fewer words if " +
+        "nothing matches. Best matches come first, then the most recently played. " +
+        "It finds only games the user has played or has trophies in; " +
+        "psn_search_store searches the whole store catalog.",
+      inputSchema: z.object({
+        user: userParam.default("me"),
+        query: z
+          .string()
+          .min(1)
+          .describe('Game name, or part of one, e.g. "astro bot".'),
+        limit: z
+          .number()
+          .int()
+          .min(1)
+          .max(50)
+          .default(10)
+          .describe("Max games to return."),
+      }),
+    },
+    handle(({ user, ...options }) => findGames(psn, user, options)),
+  );
+
+  server.registerTool(
     "psn_get_trophy_summary",
     {
       title: "Get trophy summary",
@@ -603,7 +910,8 @@ export function registerTools(
       title: "Get a game's trophy list",
       description:
         "Get the full trophy list defined for a game (names, descriptions, types, " +
-        "groups). Get npCommunicationId and npServiceName from psn_get_trophy_titles.",
+        "groups). Get npCommunicationId and npServiceName from psn_find_game or " +
+        "psn_get_trophy_titles.",
       inputSchema: z.object({
         npCommunicationId: z
           .string()
@@ -689,15 +997,16 @@ export function registerTools(
           .optional()
           .describe(
             'Game title id, e.g. "PPSA01325_00", as returned by ' +
-              "psn_get_played_games, psn_get_purchased_games, and presence " +
-              "(npTitleId).",
+              "psn_find_game, psn_get_played_games, psn_get_purchased_games, " +
+              "and presence (npTitleId).",
           ),
         npCommunicationId: z
           .string()
           .optional()
           .describe(
-            'Trophy set id, e.g. "NPWR20188_00", from psn_get_trophy_titles. ' +
-              "Use instead of titleId; requires npServiceName.",
+            'Trophy set id, e.g. "NPWR20188_00", from psn_find_game or ' +
+              "psn_get_trophy_titles. Use instead of titleId; requires " +
+              "npServiceName.",
           ),
         npServiceName: npServiceNameParam.optional(),
         status: z
