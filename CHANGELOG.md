@@ -1,5 +1,13 @@
 # psn-mcp
 
+## 0.10.0
+
+### Minor Changes
+
+- [#110](https://github.com/tmrp/psn-mcp/pull/110) [`769fd7b`](https://github.com/tmrp/psn-mcp/commit/769fd7b67283f3d3e1a22aa7e31b8eb5bc5ae0de) Thanks [@tmrp](https://github.com/tmrp)! - Send server instructions when a client connects. They say what the server covers, that a question about one game starts with psn_find_game, that the store tools work without signing in, and how to sign in when a tool reports a missing or expired NPSSO token. Clients that load tool definitions on demand show a model only the tool names until it looks one up, so until now nothing told it when to reach for this server or where to start.
+
+- [#110](https://github.com/tmrp/psn-mcp/pull/110) [`769fd7b`](https://github.com/tmrp/psn-mcp/commit/769fd7b67283f3d3e1a22aa7e31b8eb5bc5ae0de) Thanks [@tmrp](https://github.com/tmrp)! - Annotate every tool with MCP tool hints. The 20 tools that only read are marked read-only, so clients that ask before running a tool that might change something no longer need to ask for a trophy or store lookup. psn_begin_login, psn_complete_login, and psn_cancel_login are marked as not read-only and not destructive: they open or close the login browser and save the sign-in token, and change nothing on PSN.
+
 ## 0.9.0
 
 ### Minor Changes
