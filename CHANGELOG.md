@@ -1,5 +1,21 @@
 # psn-mcp
 
+## 0.9.0
+
+### Minor Changes
+
+- [#108](https://github.com/tmrp/psn-mcp/pull/108) [`bb1fcd8`](https://github.com/tmrp/psn-mcp/commit/bb1fcd886a1019b8925769a17cfb3b6e895cfda8) Thanks [@tmrp](https://github.com/tmrp)! - Add psn_compare_trophies to compare two users' trophies in one game. It returns the trophies each has earned that the other has not, with names, descriptions, and global rarity, along with each user's earned counts and how many trophies both or neither have.
+
+- [#108](https://github.com/tmrp/psn-mcp/pull/108) [`bb1fcd8`](https://github.com/tmrp/psn-mcp/commit/bb1fcd886a1019b8925769a17cfb3b6e895cfda8) Thanks [@tmrp](https://github.com/tmrp)! - Let psn_find_game search the purchased library too. With includePurchased set, a game that was bought and never started is found, and each match carries its store product id, so "do I own this?" takes one call.
+
+- [#108](https://github.com/tmrp/psn-mcp/pull/108) [`bb1fcd8`](https://github.com/tmrp/psn-mcp/commit/bb1fcd886a1019b8925769a17cfb3b6e895cfda8) Thanks [@tmrp](https://github.com/tmrp)! - Add psn_get_recent_trophies to list the trophies a user earned in the last few days across all their games, newest first, in a single call. Each trophy carries its name, description, type, global rarity, and game, and the result counts what was earned overall, by type, and per game. PSN has no such list, so answering "what did I earn this week?" used to mean going through the trophy list game by game.
+
+- [#108](https://github.com/tmrp/psn-mcp/pull/108) [`bb1fcd8`](https://github.com/tmrp/psn-mcp/commit/bb1fcd886a1019b8925769a17cfb3b6e895cfda8) Thanks [@tmrp](https://github.com/tmrp)! - Add psn_get_wishlist to list the authenticated account's PlayStation Store wishlist with current prices, and optionally only the items on sale. Store prices now also carry serviceBranding when a price depends on a service, such as a PlayStation Plus members' discount.
+
+### Patch Changes
+
+- [#108](https://github.com/tmrp/psn-mcp/pull/108) [`bb1fcd8`](https://github.com/tmrp/psn-mcp/commit/bb1fcd886a1019b8925769a17cfb3b6e895cfda8) Thanks [@tmrp](https://github.com/tmrp)! - Fix psn_get_store_product reporting a subscription offer as the price. A game in the PlayStation Plus catalog was priced as "Included" and free; the price is now what buying it costs, and the subscription offer is reported separately as subscriptionOffer.
+
 ## 0.8.0
 
 ### Minor Changes
