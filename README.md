@@ -129,6 +129,13 @@ tools start failing with an auth error, run the login flow again.
 Every user-scoped tool accepts `"me"` (the authenticated account), a PSN online
 id (username), or a numeric account id — online ids are resolved automatically.
 
+Every tool except the three login steps (`psn_begin_login`,
+`psn_complete_login`, `psn_cancel_login`) only reads and is annotated
+read-only, so a client that asks before running a tool that might change
+something can run these without asking. The server also sends usage
+instructions when a client connects: what it covers, that a question about one
+game starts with `psn_find_game`, and how to sign in.
+
 `psn_get_friends_presence` checks a whole friends list at once and returns only
 the friends who are online, including those signed in to the PlayStation App
 alone. Each entry carries the same presence fields as `psn_get_presence`.

@@ -12,7 +12,7 @@ import { serveStdio } from "@modelcontextprotocol/server/stdio";
 import type { PsnApi } from "../psn/api.js";
 import { TokenManager } from "../psn/auth.js";
 import { PsnStore } from "../psn/store.js";
-import { createPsnMcpServer } from "../server.js";
+import { createPsnMcpServer, SERVER_INSTRUCTIONS } from "../server.js";
 
 const EXPECTED_TOOLS = [
   "psn_auth_status",
@@ -38,6 +38,13 @@ const EXPECTED_TOOLS = [
   "psn_get_store_deals",
   "psn_get_store_product",
   "psn_search_store",
+];
+
+/** The tools that do something other than read: the browser sign-in steps. */
+const LOGIN_STEP_TOOLS = [
+  "psn_begin_login",
+  "psn_complete_login",
+  "psn_cancel_login",
 ];
 
 type ResponseResolver = (message: JSONRPCMessage) => void;
@@ -172,6 +179,7 @@ test("stdio serves legacy clients and lists all tools", async () => {
       }),
     );
     assert.equal(initialize.protocolVersion, "2025-11-25");
+    assert.equal(initialize.instructions, SERVER_INSTRUCTIONS);
 
     transport.notify({
       jsonrpc: "2.0",
@@ -1032,6 +1040,7 @@ test("stdio serves 2026-07-28 clients with cacheable discovery and tool lists", 
     );
     assert.equal(discovery.ttlMs, 300_000);
     assert.equal(discovery.cacheScope, "public");
+    assert.equal(discovery.instructions, SERVER_INSTRUCTIONS);
 
     const tools = resultOf(
       await transport.request({
@@ -1045,6 +1054,63 @@ test("stdio serves 2026-07-28 clients with cacheable discovery and tool lists", 
     assert.deepEqual(toolNames(tools), EXPECTED_TOOLS);
     assert.equal(tools.ttlMs, 300_000);
     assert.equal(tools.cacheScope, "public");
+  } finally {
+    await handle.close();
+  }
+});
+
+test("server instructions refer only to tools that exist", () => {
+  const named: string[] = SERVER_INSTRUCTIONS.match(/psn_[a-z_]+/g) ?? [];
+  assert.ok(named.includes("psn_find_game"));
+  for (const name of named) {
+    assert.ok(EXPECTED_TOOLS.includes(name), `unknown tool ${name}`);
+  }
+});
+
+test("every tool is annotated, and only the login steps are not read-only", async () => {
+  const transport = new TestTransport();
+  const handle = serveStdio(() => buildTestServer(), { transport });
+
+  try {
+    await transport.started;
+    const { tools } = resultOf(
+      await transport.request({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/list",
+        params: {
+          _meta: {
+            [PROTOCOL_VERSION_META_KEY]: "2026-07-28",
+            [CLIENT_INFO_META_KEY]: { name: "hints-test", version: "1.0.0" },
+            [CLIENT_CAPABILITIES_META_KEY]: {},
+          },
+        },
+      } as JSONRPCMessage),
+    ) as {
+      tools: Array<{
+        name: string;
+        annotations?: {
+          readOnlyHint?: boolean;
+          destructiveHint?: boolean;
+          openWorldHint?: boolean;
+        };
+      }>;
+    };
+
+    for (const { name, annotations } of tools) {
+      assert.ok(annotations, `${name} has no annotations`);
+      const isLoginStep = LOGIN_STEP_TOOLS.includes(name);
+      assert.equal(annotations.readOnlyHint, !isLoginStep, name);
+      // A tool that writes is taken as destructive unless it says otherwise.
+      if (isLoginStep) assert.equal(annotations.destructiveHint, false, name);
+      assert.equal(typeof annotations.openWorldHint, "boolean", name);
+    }
+    assert.deepEqual(
+      tools
+        .filter(({ annotations }) => annotations?.openWorldHint === false)
+        .map(({ name }) => name),
+      ["psn_auth_status", "psn_cancel_login"],
+    );
   } finally {
     await handle.close();
   }
