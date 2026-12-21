@@ -46,6 +46,11 @@ export interface StorePrice {
   discountText?: string;
   isFree?: boolean;
   isTiedToSubscription?: boolean;
+  /**
+   * The services a price depends on, such as "PS_PLUS" for a members' discount
+   * or "EA_ACCESS"; absent for a price open to everyone.
+   */
+  serviceBranding?: string[];
 }
 
 export interface StoreItem {
@@ -72,6 +77,11 @@ export interface CategoryGridPage {
 }
 
 export interface StoreProduct extends StoreItem {
+  /**
+   * What a subscription offers instead of the purchase price, such as a game
+   * included with PlayStation Plus; absent when the page lists no such offer.
+   */
+  subscriptionOffer?: StorePrice;
   starRating?: StarRating;
   conceptId?: string;
   url: string;
@@ -80,6 +90,20 @@ export interface StoreProduct extends StoreItem {
 interface ApolloEntity {
   __typename?: string;
   [key: string]: unknown;
+}
+
+/** The product fields the store's pages, GraphQL API, and wishlist share. */
+export interface StoreEntity {
+  __typename?: string;
+  id?: unknown;
+  name?: unknown;
+  localizedStoreDisplayClassification?: unknown;
+  storeDisplayClassification?: unknown;
+  platforms?: unknown;
+  price?: unknown;
+  /** A product's images; the wishlist carries a single `boxArt` instead. */
+  media?: unknown;
+  boxArt?: unknown;
 }
 
 type ApolloState = Record<string, ApolloEntity>;
@@ -97,6 +121,68 @@ interface StoreGraphqlResponse<T> {
   errors?: Array<{ message?: unknown }> | null;
   /** How the API reports a query hash it does not accept. */
   message?: unknown;
+}
+
+/** A price as the store reports it, reduced to the fields the tools return. */
+export function toStorePrice(value: unknown): StorePrice | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const price = value as Record<string, unknown>;
+  const discountText = [
+    price.discountText,
+    price.displayDiscountText,
+    price.savingTag,
+  ].find(
+    (field): field is string => typeof field === "string" && field.length > 0,
+  );
+  // The store marks a price that depends on no service as "NONE".
+  const services = Array.isArray(price.serviceBranding)
+    ? price.serviceBranding.filter(
+        (service): service is string =>
+          typeof service === "string" && service !== "NONE",
+      )
+    : [];
+  const normalized: StorePrice = {
+    basePrice:
+      typeof price.basePrice === "string" ? price.basePrice : undefined,
+    discountedPrice:
+      typeof price.discountedPrice === "string"
+        ? price.discountedPrice
+        : undefined,
+    discountText,
+    isFree: typeof price.isFree === "boolean" ? price.isFree : undefined,
+    isTiedToSubscription:
+      typeof price.isTiedToSubscription === "boolean"
+        ? price.isTiedToSubscription
+        : undefined,
+    ...(services.length > 0 ? { serviceBranding: services } : {}),
+  };
+  return Object.values(normalized).some((field) => field !== undefined)
+    ? normalized
+    : undefined;
+}
+
+/** A store product reduced to the fields the tools return. */
+export function toStoreItem(
+  entity: StoreEntity,
+  priceOverride?: StorePrice,
+): StoreItem {
+  const price = priceOverride ?? toStorePrice(entity.price);
+  const media = entity.media as
+    Array<{ type: string; url: string; role: string }> | undefined;
+  const image =
+    media?.find((m) => m.type === "IMAGE" && m.role === "MASTER") ??
+    media?.find((m) => m.type === "IMAGE") ??
+    (entity.boxArt as { url?: string } | null | undefined);
+  return {
+    productId: String(entity.id ?? ""),
+    name: String(entity.name ?? ""),
+    type: (entity.localizedStoreDisplayClassification ??
+      entity.storeDisplayClassification ??
+      undefined) as string | undefined,
+    platforms: (entity.platforms ?? undefined) as string[] | undefined,
+    price,
+    imageUrl: image?.url ?? undefined,
+  };
 }
 
 export class PsnStore {
@@ -202,56 +288,6 @@ export class PsnStore {
     return body.data;
   }
 
-  private toStorePrice(value: unknown): StorePrice | undefined {
-    if (!value || typeof value !== "object") return undefined;
-    const price = value as Record<string, unknown>;
-    const discountText = [
-      price.discountText,
-      price.displayDiscountText,
-      price.savingTag,
-    ].find(
-      (field): field is string => typeof field === "string" && field.length > 0,
-    );
-    const normalized: StorePrice = {
-      basePrice:
-        typeof price.basePrice === "string" ? price.basePrice : undefined,
-      discountedPrice:
-        typeof price.discountedPrice === "string"
-          ? price.discountedPrice
-          : undefined,
-      discountText,
-      isFree: typeof price.isFree === "boolean" ? price.isFree : undefined,
-      isTiedToSubscription:
-        typeof price.isTiedToSubscription === "boolean"
-          ? price.isTiedToSubscription
-          : undefined,
-    };
-    return Object.values(normalized).some((field) => field !== undefined)
-      ? normalized
-      : undefined;
-  }
-
-  private toStoreItem(
-    entity: ApolloEntity,
-    priceOverride?: StorePrice,
-  ): StoreItem {
-    const price = priceOverride ?? this.toStorePrice(entity.price);
-    const media = entity.media as
-      Array<{ type: string; url: string; role: string }> | undefined;
-    const image =
-      media?.find((m) => m.type === "IMAGE" && m.role === "MASTER") ??
-      media?.find((m) => m.type === "IMAGE");
-    return {
-      productId: String(entity.id ?? ""),
-      name: String(entity.name ?? ""),
-      type: (entity.localizedStoreDisplayClassification ??
-        entity.storeDisplayClassification) as string | undefined,
-      platforms: entity.platforms as string[] | undefined,
-      price,
-      imageUrl: image?.url,
-    };
-  }
-
   private extractBatarangCaches(
     pageProps: Record<string, unknown>,
   ): ApolloState[] {
@@ -295,22 +331,31 @@ export class PsnStore {
     return matches.length > 0 ? Object.assign({}, ...matches) : undefined;
   }
 
-  private findProductPrice(
+  /**
+   * Every price the page lists for a product, in page order: the purchase
+   * price, and for some games what a subscription offers instead.
+   */
+  private findProductPrices(
     product: ApolloEntity,
     states: ApolloState[],
     productId: string,
-  ): StorePrice | undefined {
-    const direct = this.toStorePrice(product.price);
-    if (direct) return direct;
+  ): StorePrice[] {
+    const direct = toStorePrice(product.price);
+    if (direct) return [direct];
 
+    const prices: StorePrice[] = [];
     const ctaRefs = (product.webctas as ApolloRef[] | undefined) ?? [];
     for (const ref of ctaRefs) {
       if (!ref.__ref) continue;
       for (const state of states) {
-        const price = this.toStorePrice(state[ref.__ref]?.price);
-        if (price) return price;
+        const price = toStorePrice(state[ref.__ref]?.price);
+        if (price) {
+          prices.push(price);
+          break;
+        }
       }
     }
+    if (prices.length > 0) return prices;
 
     // Current product pages keep the price on a GameCTA entity in a
     // micro-frontend cache. The primary product id is part of that entity key.
@@ -326,11 +371,11 @@ export class PsnStore {
         if (value.__typename !== "GameCTA" || !matchesProduct) {
           continue;
         }
-        const price = this.toStorePrice(value.price);
-        if (price) return price;
+        const price = toStorePrice(value.price);
+        if (price) prices.push(price);
       }
     }
-    return undefined;
+    return prices;
   }
 
   private toStarRating(value: unknown): StarRating | undefined {
@@ -382,7 +427,7 @@ export class PsnStore {
       totalCount: grid.pageInfo?.totalCount,
       items: (grid.products ?? [])
         .filter((product) => Boolean(product?.id))
-        .map((product) => this.toStoreItem(product)),
+        .map((product) => toStoreItem(product)),
     };
   }
 
@@ -410,11 +455,19 @@ export class PsnStore {
         ? (concept?.id?.toString() ?? concept?.__ref?.replace(/^Concept:/, ""))
         : String(entity.conceptId);
 
+    // A game in a subscription catalog lists that offer too, sometimes
+    // first: the price is the one that does not need the subscription.
+    const prices = this.findProductPrices(entity, states, productId);
+    const price =
+      prices.find((p) => p.isTiedToSubscription !== true) ?? prices[0];
+    const subscriptionOffer =
+      price?.isTiedToSubscription === true
+        ? undefined
+        : prices.find((p) => p.isTiedToSubscription === true);
+
     return {
-      ...this.toStoreItem(
-        entity,
-        this.findProductPrice(entity, states, productId),
-      ),
+      ...toStoreItem(entity, price),
+      ...(subscriptionOffer ? { subscriptionOffer } : {}),
       starRating:
         this.toStarRating(entity.starRating) ??
         this.extractStarRating(pageProps, productId),
@@ -470,7 +523,7 @@ export class PsnStore {
         (result) =>
           result?.__typename === "Product" && result.id && result.name,
       )
-      .map((result) => this.toStoreItem(result));
+      .map((result) => toStoreItem(result));
   }
 
   /**

@@ -30,8 +30,11 @@ const EXPECTED_TOOLS = [
   "psn_get_title_trophies",
   "psn_get_earned_trophies",
   "psn_get_trophy_progress",
+  "psn_get_recent_trophies",
+  "psn_compare_trophies",
   "psn_get_played_games",
   "psn_get_purchased_games",
+  "psn_get_wishlist",
   "psn_get_store_deals",
   "psn_get_store_product",
   "psn_search_store",
@@ -111,6 +114,43 @@ function resultOf(message: JSONRPCMessage): Record<string, unknown> {
 
 function toolNames(result: Record<string, unknown>): string[] {
   return (result.tools as Array<{ name: string }>).map((tool) => tool.name);
+}
+
+/** Serves `psn` over a test transport and calls one of the server's tools. */
+async function serveTool(psn: PsnApi, name: string) {
+  const transport = new TestTransport();
+  const handle = serveStdio(() => buildTestServer(psn), { transport });
+  await transport.started;
+  let id = 0;
+  return {
+    close: () => handle.close(),
+    /** The tool's JSON result, or its error text when the call failed. */
+    call: async (args: Record<string, unknown>) => {
+      const result = resultOf(
+        await transport.request({
+          jsonrpc: "2.0",
+          id: ++id,
+          method: "tools/call",
+          params: {
+            name,
+            arguments: args,
+            _meta: {
+              [PROTOCOL_VERSION_META_KEY]: "2026-07-28",
+              [CLIENT_INFO_META_KEY]: { name: "tool-test", version: "1.0.0" },
+              [CLIENT_CAPABILITIES_META_KEY]: {},
+            },
+          },
+        } as JSONRPCMessage),
+      );
+      const [{ text }] = result.content as Array<{ text: string }>;
+      const isError = result.isError === true;
+      return {
+        isError,
+        text,
+        data: isError ? undefined : JSON.parse(text),
+      };
+    },
+  };
 }
 
 test("stdio serves legacy clients and lists all tools", async () => {
@@ -680,6 +720,294 @@ test("find-game tool searches the authenticated account by default and validates
     assert.deepEqual(calls, [], "invalid input must not call PSN");
   } finally {
     await handle.close();
+  }
+});
+
+test("find-game tool searches the purchased library only when asked", async () => {
+  let libraryReads = 0;
+  const psn = {
+    resolveAccountId: async (user: string) => user,
+    getOwnAccountId: async () => "1",
+    getAllPlayedGames: async () => [],
+    getAllTrophyTitles: async () => [],
+    getTrophySetsByTitleId: async () => new Map(),
+    getAllPurchasedGames: async () => {
+      libraryReads++;
+      return [
+        {
+          titleId: "PPSA00001_00",
+          name: "Example Game",
+          platform: "PS5",
+          productId: "EP0001-PPSA00001_00-0000000000000000",
+          entitlementId: "entitlement-1",
+          membership: "PS_PLUS",
+        },
+      ];
+    },
+  } as unknown as PsnApi;
+  const tool = await serveTool(psn, "psn_find_game");
+
+  try {
+    const played = await tool.call({ query: "example" });
+    assert.equal(libraryReads, 0);
+    assert.deepEqual(played.data, {
+      query: "example",
+      games: [],
+      truncated: false,
+      playedGamesChecked: 0,
+      trophyTitlesChecked: 0,
+    });
+
+    const owned = await tool.call({ query: "example", includePurchased: true });
+    assert.equal(libraryReads, 1);
+    assert.deepEqual(owned.data, {
+      query: "example",
+      games: [
+        {
+          name: "Example Game",
+          titleId: "PPSA00001_00",
+          purchased: [
+            {
+              productId: "EP0001-PPSA00001_00-0000000000000000",
+              platform: "PS5",
+              membership: "PS_PLUS",
+            },
+          ],
+        },
+      ],
+      truncated: false,
+      playedGamesChecked: 0,
+      trophyTitlesChecked: 0,
+      purchasedGamesChecked: 1,
+    });
+
+    const invalid = await tool.call({
+      query: "example",
+      includePurchased: "yes",
+    });
+    assert.equal(invalid.isError, true);
+    assert.equal(libraryReads, 1, "invalid input must not call PSN");
+  } finally {
+    await tool.close();
+  }
+});
+
+test("recent-trophies tool looks at the authenticated account's last 7 days by default and validates inputs", async () => {
+  const calls: Array<[string, number]> = [];
+  const psn = {
+    resolveAccountId: async (user: string) => user,
+    getTrophyTitlesUpdatedSince: async (accountId: string, since: number) => {
+      calls.push([accountId, since]);
+      return [];
+    },
+  } as unknown as PsnApi;
+  const tool = await serveTool(psn, "psn_get_recent_trophies");
+  const dayMs = 24 * 60 * 60 * 1000;
+
+  try {
+    const before = Date.now();
+    const { data } = await tool.call({});
+    const after = Date.now();
+    assert.equal(calls.length, 1);
+    const [accountId, since] = calls[0];
+    assert.equal(accountId, "me");
+    assert.ok(since >= before - 7 * dayMs && since <= after - 7 * dayMs);
+    assert.deepEqual(data, {
+      since: new Date(since).toISOString(),
+      earnedCount: 0,
+      earnedTrophies: { bronze: 0, silver: 0, gold: 0, platinum: 0 },
+      games: [],
+      trophies: [],
+      truncated: false,
+      gamesChecked: 0,
+    });
+
+    const wider = await tool.call({
+      user: "Some_Player",
+      days: 365,
+      limit: 100,
+    });
+    assert.equal(wider.isError, false);
+    assert.equal(calls[1][0], "Some_Player");
+    assert.ok(Math.abs(Date.now() - 365 * dayMs - calls[1][1]) < 60_000);
+
+    for (const invalid of [
+      { days: 0 },
+      { days: 366 },
+      { days: 1.5 },
+      { days: "7" },
+      { limit: 0 },
+      { limit: 101 },
+      { user: 5 },
+    ]) {
+      const result = await tool.call(invalid);
+      assert.equal(result.isError, true, JSON.stringify(invalid));
+    }
+    assert.equal(calls.length, 2, "invalid input must not call PSN");
+  } finally {
+    await tool.close();
+  }
+});
+
+test("compare-trophies tool compares the authenticated account with another user and validates inputs", async () => {
+  const calls: unknown[][] = [];
+  const trophy = { trophyId: 1, trophyHidden: false, trophyType: "gold" };
+  const list = (trophies: object[]) => ({
+    trophySetVersion: "01.00",
+    hasTrophyGroups: false,
+    trophies,
+    totalItemCount: trophies.length,
+  });
+  const psn = {
+    resolveAccountId: async (user: string) => {
+      calls.push(["resolveAccountId", user]);
+      return user;
+    },
+    getOwnAccountId: async () => "1",
+    getTrophyGroups: async () => ({
+      trophyTitleName: "Example Game",
+      trophyTitlePlatform: "PS5",
+      trophyGroups: [],
+    }),
+    getAllTitleTrophies: async (...args: unknown[]) => {
+      calls.push(["getAllTitleTrophies", ...args]);
+      return list([{ ...trophy, trophyName: "Champion" }]);
+    },
+    getAllEarnedTrophies: async (accountId: string) =>
+      list([
+        accountId === "me"
+          ? { ...trophy, earned: true, earnedDateTime: "2026-12-01T10:00:00Z" }
+          : { ...trophy, earned: false },
+      ]),
+  } as unknown as PsnApi;
+  const tool = await serveTool(psn, "psn_compare_trophies");
+  const game = { npCommunicationId: "NPWR00001_00", npServiceName: "trophy2" };
+
+  try {
+    const { data } = await tool.call({ otherUser: "Friend", ...game });
+    assert.deepEqual(calls, [
+      ["resolveAccountId", "me"],
+      ["resolveAccountId", "Friend"],
+      // The whole trophy list by default.
+      ["getAllTitleTrophies", "NPWR00001_00", "trophy2", "all"],
+    ]);
+    assert.deepEqual(data, {
+      npCommunicationId: "NPWR00001_00",
+      npServiceName: "trophy2",
+      trophyTitleName: "Example Game",
+      trophyTitlePlatform: "PS5",
+      trophyCount: 1,
+      user: {
+        user: "me",
+        earnedCount: 1,
+        earnedTrophies: { bronze: 0, silver: 0, gold: 1, platinum: 0 },
+      },
+      otherUser: {
+        user: "Friend",
+        earnedCount: 0,
+        earnedTrophies: { bronze: 0, silver: 0, gold: 0, platinum: 0 },
+      },
+      earnedByBothCount: 0,
+      earnedByNeitherCount: 0,
+      earnedOnlyByUser: [
+        {
+          trophyId: 1,
+          trophyHidden: false,
+          trophyType: "gold",
+          trophyName: "Champion",
+          earnedDateTime: "2026-12-01T10:00:00Z",
+        },
+      ],
+      earnedOnlyByOtherUser: [],
+    });
+
+    calls.length = 0;
+    const noGame = await tool.call({ otherUser: "Friend" });
+    assert.equal(noGame.isError, true);
+    assert.match(noGame.text, /Pass a titleId/);
+    for (const invalid of [
+      {},
+      game,
+      { otherUser: 5, ...game },
+      { otherUser: "Friend", ...game, npServiceName: "trophy3" },
+      { otherUser: "Friend", ...game, trophyGroupId: 1 },
+    ]) {
+      const result = await tool.call(invalid);
+      assert.equal(result.isError, true, JSON.stringify(invalid));
+    }
+    assert.deepEqual(calls, [], "invalid input must not call PSN");
+  } finally {
+    await tool.close();
+  }
+});
+
+test("wishlist tool lists the whole wishlist unless asked for what is on sale", async () => {
+  let reads = 0;
+  const item = (id: string, discountText: string | null) => ({
+    __typename: "Product",
+    id,
+    name: `Game ${id}`,
+    platforms: ["PS5"],
+    price: {
+      basePrice: "$59.99",
+      discountedPrice: discountText ? "$29.99" : "$59.99",
+      discountText,
+      isFree: false,
+      isTiedToSubscription: false,
+      serviceBranding: ["NONE"],
+    },
+  });
+  const psn = {
+    getWishlist: async () => {
+      reads++;
+      return [item("FULL", null), item("SALE", "-50%")];
+    },
+  } as unknown as PsnApi;
+  const tool = await serveTool(psn, "psn_get_wishlist");
+
+  try {
+    const all = await tool.call({});
+    assert.deepEqual(all.data, {
+      totalItemCount: 2,
+      onSaleCount: 1,
+      items: [
+        {
+          productId: "FULL",
+          name: "Game FULL",
+          platforms: ["PS5"],
+          price: {
+            basePrice: "$59.99",
+            discountedPrice: "$59.99",
+            isFree: false,
+            isTiedToSubscription: false,
+          },
+        },
+        {
+          productId: "SALE",
+          name: "Game SALE",
+          platforms: ["PS5"],
+          price: {
+            basePrice: "$59.99",
+            discountedPrice: "$29.99",
+            discountText: "-50%",
+            isFree: false,
+            isTiedToSubscription: false,
+          },
+        },
+      ],
+    });
+
+    const onSale = await tool.call({ onSaleOnly: true });
+    assert.deepEqual(
+      onSale.data.items.map((entry: { productId: string }) => entry.productId),
+      ["SALE"],
+    );
+    assert.equal(onSale.data.totalItemCount, 2);
+
+    assert.equal((await tool.call({ onSaleOnly: "yes" })).isError, true);
+    assert.equal(reads, 2, "invalid input must not call PSN");
+  } finally {
+    await tool.close();
   }
 });
 

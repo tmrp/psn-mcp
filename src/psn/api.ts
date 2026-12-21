@@ -17,6 +17,7 @@ import type {
   TrophyTitlesResponse,
   UniversalSearchResponse,
   UserProfile,
+  WishlistItem,
 } from "./types.js";
 
 export type NpServiceName = "trophy" | "trophy2";
@@ -35,6 +36,11 @@ export interface PurchasedGamesOptions {
 // https://github.com/achievements-app/psn-api/blob/main/src/graphql/operationHashes.ts
 const PURCHASED_GAMES_QUERY_HASH =
   "827a423f6a8ddca4107ac01395af2ec0eafd8396fc7fa204aaf9b7ed2eefa168";
+// The SHA-256 of the wishlist query library.playstation.com/wishlist runs, as
+// its Apollo client prints it: `__typename` added to every selection set and
+// the selections sorted by name.
+const WISHLIST_QUERY_HASH =
+  "1fa88dd6c70279e3d914f7ba535b2558a7e45821d030cb2a63a8e450963d12c3";
 
 /** PSN answers HTTP 400 to a bulk presence request for more than 100 accounts. */
 const PRESENCE_BATCH_SIZE = 100;
@@ -48,7 +54,7 @@ const PRESENCE_LOOKUP_CONCURRENCY = 8;
  * rejected batch) rather than one that would fail every request: an expired
  * session, throttling, a PSN outage, or no network.
  */
-function isAccountSpecificError(error: unknown): boolean {
+export function isAccountSpecificError(error: unknown): boolean {
   return (
     error instanceof PsnApiError &&
     error.status >= 400 &&
@@ -83,6 +89,16 @@ async function allTrophyPages(
 const PLAYED_GAMES_PAGE_SIZE = 200;
 /** Trophy titles requested per page when reading a whole trophy list. */
 const TROPHY_TITLES_PAGE_SIZE = 800;
+/**
+ * Trophy titles requested per page when reading only the recently updated
+ * ones, which are the first in the list.
+ */
+const RECENT_TROPHY_TITLES_PAGE_SIZE = 100;
+/**
+ * Games requested per page when reading a whole purchased library. PSN
+ * returns a library of several hundred games as a single page of this size.
+ */
+const PURCHASED_LIBRARY_PAGE_SIZE = 1000;
 /** PSN takes at most this many title ids in one trophy set lookup. */
 const TROPHY_SET_LOOKUP_BATCH_SIZE = 5;
 /** Trophy set lookups in flight at once. */
@@ -117,14 +133,27 @@ async function allListPages<T>(
   return items;
 }
 
-interface PurchasedGamesGraphqlResponse {
-  data?: {
-    purchasedTitlesRetrieve?: {
-      games: PurchasedGame[];
-      pageInfo?: PurchasedGamesPageInfo | null;
-    } | null;
-  } | null;
+interface GraphqlResponse<T> {
+  data?: T | null;
   errors?: Array<{ message?: string }>;
+}
+
+type PurchasedGamesGraphqlResponse = GraphqlResponse<{
+  purchasedTitlesRetrieve?: {
+    games: PurchasedGame[];
+    pageInfo?: PurchasedGamesPageInfo | null;
+  } | null;
+}>;
+
+type WishlistGraphqlResponse = GraphqlResponse<{
+  storeWishlistSecure?: Array<WishlistItem | null> | null;
+}>;
+
+function graphqlErrorDetails(response: GraphqlResponse<unknown>): string {
+  return (response?.errors ?? [])
+    .map((error) => error?.message)
+    .filter(Boolean)
+    .join("; ");
 }
 
 /**
@@ -346,6 +375,42 @@ export class PsnApi {
     });
   }
 
+  /**
+   * The games a user's trophies changed in since a moment in time (epoch ms),
+   * most recently updated first. PSN lists trophy titles in that order, so
+   * reading stops at the first page that reaches back past the moment.
+   */
+  async getTrophyTitlesUpdatedSince(
+    accountId: string,
+    since: number,
+  ): Promise<TrophyTitle[]> {
+    const updatedSince = (title: TrophyTitle) =>
+      Date.parse(title.lastUpdatedDateTime) >= since;
+    const updated: TrophyTitle[] = [];
+    let offset = 0;
+    while (true) {
+      const page = await this.getTrophyTitles(
+        accountId,
+        RECENT_TROPHY_TITLES_PAGE_SIZE,
+        offset,
+      );
+      const titles = page?.trophyTitles ?? [];
+      updated.push(...titles.filter(updatedSince));
+      const oldest = titles.at(-1);
+      const nextOffset = page?.nextOffset ?? offset + titles.length;
+      if (
+        !oldest ||
+        !updatedSince(oldest) ||
+        // An offset that does not advance would fetch the same page forever.
+        nextOffset <= offset ||
+        (page.totalItemCount !== undefined && nextOffset >= page.totalItemCount)
+      ) {
+        return updated;
+      }
+      offset = nextOffset;
+    }
+  }
+
   /** Trophy definitions for a title (names, descriptions, types). */
   getTitleTrophies(
     npCommunicationId: string,
@@ -490,6 +555,43 @@ export class PsnApi {
 
   // ---- Game library ------------------------------------------------------
 
+  /**
+   * Runs one of the web API's persisted GraphQL queries, which it takes by
+   * the hash of their text and only if Sony has whitelisted it.
+   */
+  private async persistedQuery<T>(
+    operationName: string,
+    sha256Hash: string,
+    variables: Record<string, unknown>,
+  ): Promise<T> {
+    try {
+      return await this.http.request<T>("/graphql/v1/op", {
+        api: "web",
+        // Apollo's CSRF protection also requires a header on bodyless GETs.
+        headers: { "apollo-require-preflight": "true" },
+        query: {
+          operationName,
+          variables: JSON.stringify(variables),
+          extensions: JSON.stringify({
+            persistedQuery: { version: 1, sha256Hash },
+          }),
+        },
+      });
+    } catch (error) {
+      if (
+        error instanceof PsnApiError &&
+        error.message.includes("not whitelisted")
+      ) {
+        throw new PsnApiError(
+          `${error.message}. PSN has changed its ${operationName} query, so psn-mcp needs updating.`,
+          error.status,
+          error.body,
+        );
+      }
+      throw error;
+    }
+  }
+
   /** Digital purchases for the authenticated account, including unplayed games. */
   async getPurchasedGames(
     options: PurchasedGamesOptions = {},
@@ -522,41 +624,24 @@ export class PsnApi {
       membership,
       sortDirection = "desc",
     } = options;
-    const response = await this.http.request<PurchasedGamesGraphqlResponse>(
-      "/graphql/v1/op",
+    const response = await this.persistedQuery<PurchasedGamesGraphqlResponse>(
+      "getPurchasedGameList",
+      PURCHASED_GAMES_QUERY_HASH,
       {
-        api: "web",
-        // Apollo's CSRF protection also requires a header on bodyless GETs.
-        headers: { "apollo-require-preflight": "true" },
-        query: {
-          operationName: "getPurchasedGameList",
-          variables: JSON.stringify({
-            isActive,
-            platform,
-            size: limit,
-            start: offset,
-            sortBy: "ACTIVE_DATE",
-            sortDirection,
-            membership,
-          }),
-          extensions: JSON.stringify({
-            persistedQuery: {
-              version: 1,
-              sha256Hash: PURCHASED_GAMES_QUERY_HASH,
-            },
-          }),
-        },
+        isActive,
+        platform,
+        size: limit,
+        start: offset,
+        sortBy: "ACTIVE_DATE",
+        sortDirection,
+        membership,
       },
     );
 
     // GraphQL can report failures (including expired query hashes) with HTTP 200.
     if (response?.errors?.length) {
-      const details = response.errors
-        .map((error) => error.message)
-        .filter(Boolean)
-        .join("; ");
       throw new Error(
-        `PSN purchased games query failed: ${details || "Unknown GraphQL error"}`,
+        `PSN purchased games query failed: ${graphqlErrorDetails(response) || "Unknown GraphQL error"}`,
       );
     }
     const library = response?.data?.purchasedTitlesRetrieve;
@@ -577,6 +662,41 @@ export class PsnApi {
         ? { nextOffset }
         : {}),
     };
+  }
+
+  /**
+   * Every active game in the authenticated account's digital library, newest
+   * first, without play time.
+   */
+  getAllPurchasedGames(): Promise<PurchasedGame[]> {
+    return allListPages(async (offset) => {
+      const page = await this.getPurchasedGamesPage({
+        limit: PURCHASED_LIBRARY_PAGE_SIZE,
+        offset,
+      });
+      return { ...page, items: page.games };
+    });
+  }
+
+  /**
+   * The authenticated account's store wishlist, in PSN's order, priced for
+   * the account's own store region and named in its language.
+   */
+  async getWishlist(): Promise<WishlistItem[]> {
+    const response = await this.persistedQuery<WishlistGraphqlResponse>(
+      "storeRetrieveWishlist",
+      WISHLIST_QUERY_HASH,
+      {},
+    );
+    const items = response?.data?.storeWishlistSecure;
+    // PSN reports a product it cannot price in `errors`, next to a list that
+    // still names it, so only a missing list is a failure.
+    if (!Array.isArray(items)) {
+      throw new Error(
+        `PSN wishlist query failed: ${graphqlErrorDetails(response) || "PSN returned no wishlist."}`,
+      );
+    }
+    return items.filter((item): item is WishlistItem => Boolean(item?.id));
   }
 
   /** Sony accepts NONE but returns an empty library, so filter raw pages here. */

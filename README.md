@@ -5,7 +5,8 @@
 **A [Model Context Protocol](https://modelcontextprotocol.io) server for the PlayStation Network**
 
 Let MCP clients like Claude look up PSN profiles, friends, online presence,
-trophies, purchased games, play history, and store deals — in plain language.
+trophies, purchased games, play history, your wishlist, and store deals — in
+plain language.
 
 <br />
 
@@ -28,9 +29,12 @@ PlayStation mobile app does and talks directly to Sony's mobile and web APIs.
 - 🧑‍🤝‍🧑 **Profiles & friends** — look up any player, resolve friends lists to full profiles
 - 🟢 **Live presence** — see which friends are online, on which platform, and what they're playing, in one call
 - 🏆 **Trophies** — levels, tiers, per-game progress, and what's left to earn in a game with names and global rarity, in one call
+- 📅 **Recent trophies** — what a player earned lately across all their games, newest first, in one call
+- 🤝 **Trophy comparison** — which trophies each of two players has in a game that the other lacks
 - ⏱️ **Play history** — PS4/PS5 games with play counts and total durations
 - 🔎 **Game lookup** — find a game by name and get its ids, play time, and trophy progress, in one call
 - 🎮 **Purchased library** — digital PS4/PS5 games, including unplayed titles, with artwork and license metadata
+- 💝 **Wishlist** — your store wishlist with current prices, and what on it is on sale
 - 🛒 **Store** — deals, prices, discounts, and review scores, **no PSN account required**
 - 🔒 **Zero client deps** — pure TypeScript on Node `fetch`, credentials stored owner-only
 
@@ -113,8 +117,11 @@ tools start failing with an auth error, run the login flow again.
 | `psn_get_title_trophies`   | Full trophy list defined for a game (names, types, groups)         |
 | `psn_get_earned_trophies`  | Which trophies a user earned in a game, with timestamps and rarity |
 | `psn_get_trophy_progress`  | What a user has left to earn in a game, with names and rarity      |
+| `psn_get_recent_trophies`  | Trophies a user earned lately across all games, newest first       |
+| `psn_compare_trophies`     | Trophies each of two users has in a game that the other lacks      |
 | `psn_get_played_games`     | Played PS4/PS5 games with play counts and durations                |
 | `psn_get_purchased_games`  | Your digital PS4/PS5 library with artwork and entitlement metadata |
+| `psn_get_wishlist`         | Your store wishlist with current prices and what is on sale        |
 | `psn_get_store_deals`      | Games on sale, with prices, discounts, and (optional) star ratings |
 | `psn_get_store_product`    | Store product details: price, discount, and community star rating  |
 | `psn_search_store`         | Search the store catalog by name, with current prices              |
@@ -148,6 +155,14 @@ are the number of entries searched. If privacy settings hide one of the two
 lists, the other is still searched and `playedGamesError` or
 `trophyTitlesError` says which was unavailable. Only games the user has played
 or has trophies in are found; use `psn_search_store` for the store catalog.
+
+Set `includePurchased: true` to search your purchased library as well, which
+answers "do I own this?" for games you have never started. A game found only
+there has a `titleId` and its `purchased` entries, each with the store
+`productId`, platform, and membership; a played game gains the same entries,
+and the library's own name for it, such as an edition, also counts as a match.
+`purchasedGamesChecked` is the number of library entries searched. The library
+is the authenticated account's, so this works only with `user: "me"`.
 
 `psn_get_purchased_games` accesses only the authenticated account and has no
 `user` parameter. It returns digital library entitlements, including unplayed
@@ -197,9 +212,47 @@ has played the game. A game with several trophy sets, such as a collection, is
 reported as an error that lists them, so one can be picked by
 `npCommunicationId`.
 
+`psn_get_recent_trophies` answers "what have I earned lately?" across all
+games, which PSN has no list for. It reads the games whose trophies changed in
+the last `days` days (7 by default, at most 365) and returns the trophies
+earned in that time, newest first, each with its name, description, type,
+global rarity, and game. `earnedCount`, the per-type counts, and the per-game
+counts in `games` cover every trophy earned in that time, while `limit` (25 by
+default, at most 100) caps the list and `truncated` says when it did. Each
+game read costs a request, and one more if any of its trophies are listed, so
+at most the 50 most recently active games are read; `gamesNotChecked` reports
+any left out, which a smaller `days` avoids, and `gamesUnavailable` any PSN
+would not report on.
+
+`psn_compare_trophies` sets two players side by side in one game. `user` is
+the authenticated account by default and `otherUser` the player to compare
+with; the game is identified as for `psn_get_trophy_progress`. It returns the
+trophies each has earned that the other has not, `earnedOnlyByUser` and
+`earnedOnlyByOtherUser`, most commonly earned first, along with each player's
+earned counts and how many trophies both or neither have. Both players need a
+trophy record in the same trophy set, and a game's PS4 and PS5 versions have
+separate sets, so a player with no record is reported as an error that names
+them. The other player's trophies must be visible to you.
+
+`psn_get_wishlist` lists the authenticated account's store wishlist with
+current prices, in the same shape as the store tools: `productId`, name, type,
+platforms, and price. `totalItemCount` and `onSaleCount` cover the whole
+wishlist; set `onSaleOnly: true` to list only what is discounted right now. A
+price with `serviceBranding`, such as `PS_PLUS`, is for members of that
+service. Prices and text come in the account's own store region and language,
+whatever `PSN_STORE_LOCALE` is set to. A game with no product to buy yet has a
+`conceptId` in place of a `productId`, and an item the store cannot price has
+no `price`. `psn_get_store_product` looks a `productId` up in the
+`PSN_STORE_LOCALE` region, so set that to your account's region if it cannot
+find a wishlisted product. Like `psn_get_purchased_games`, it has no `user`
+parameter.
+
 The three `store` tools browse the public PlayStation Store and need **no PSN
 account**. Set `PSN_STORE_LOCALE` (e.g. `en-gb`, `de-de`, `ja-jp`) to change the
-store region and currency; the default is `en-us`.
+store region and currency; the default is `en-us`. In `psn_get_store_product`,
+`price` is what buying the product costs. A game that a subscription also
+offers, such as one in the PlayStation Plus catalog, lists that separately as
+`subscriptionOffer`.
 
 ## 💬 Examples
 
@@ -242,6 +295,16 @@ descriptions, and global rarity.
 Calls `psn_get_presence` for the current game's title id, then
 `psn_get_trophy_progress` with that `titleId` and `trophyGroupId: "default"`.
 
+> _"What trophies did I earn this week?"_
+
+Calls `psn_get_recent_trophies`, which lists them newest first with the game
+each is from, and counts them per game.
+
+> _"Which trophies does my friend have in Elden Ring that I don't?"_
+
+Finds the game with `psn_find_game`, then calls `psn_compare_trophies` with the
+friend as `otherUser`; `earnedOnlyByOtherUser` is the answer.
+
 #### ⏱️ Play history
 
 > _"How many hours have I put into my ten most-played PS5 games?"_
@@ -266,6 +329,18 @@ prices and ratings (these are not the original purchase price).
 
 Calls `psn_get_purchased_games`, which includes play time by default.
 
+> _"Do I own Final Fantasy VII Rebirth?"_
+
+Calls `psn_find_game` with `includePurchased: true`, which finds the game in
+the library even if it was never started.
+
+#### 💝 Wishlist
+
+> _"Is anything on my wishlist on sale right now?"_
+
+Calls `psn_get_wishlist` with `onSaleOnly: true`, which returns the discounted
+items with their base and sale prices.
+
 #### 🛒 Store (no PSN account needed)
 
 > _"Give me the top 10 games currently on sale based on review score."_
@@ -288,7 +363,7 @@ src/
   psn/
     auth.ts       NPSSO -> OAuth code -> access token exchange, auto-refresh
     http.ts       Authenticated JSON client for Sony's mobile and web APIs
-    api.ts        Typed endpoint wrappers (profiles, trophies, game libraries, search)
+    api.ts        Typed endpoint wrappers (profiles, trophies, game libraries, wishlist)
     store.ts      Public store catalog: deals, search, prices, star ratings
     types.ts      PSN API response types
 ```
@@ -301,9 +376,10 @@ payloads the store server-renders into each product page's `__NEXT_DATA__`
 blob. Both are coupled to the store: a retired query hash or a changed page
 structure is returned as a tool error.
 
-The purchased library uses the authenticated web GraphQL API's persisted
-`getPurchasedGameList` query. Like the other undocumented endpoints, its query
-hash and response shape may change; GraphQL failures are returned as tool errors.
+The purchased library and the wishlist use the authenticated web GraphQL API's
+persisted `getPurchasedGameList` and `storeRetrieveWishlist` queries. Like the
+other undocumented endpoints, their query hashes and response shapes may
+change; a retired hash and other GraphQL failures are returned as tool errors.
 
 Authentication is lazy: the server starts and lists tools without credentials;
 the token exchange happens on the first tool call. Access tokens are refreshed

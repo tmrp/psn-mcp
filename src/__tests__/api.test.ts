@@ -631,3 +631,248 @@ test("getTrophySetsByTitleId fails on errors that affect every request", async (
     assert.deepEqual(requests, ["A,B"], `HTTP ${status}`);
   }
 });
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+const NEWEST_UPDATE = Date.parse("2026-12-20T12:00:00Z");
+
+/**
+ * A trophy list of `total` games in PSN's order: most recently updated first,
+ * here each a day before the one above it.
+ */
+function trophyTitlesByRecency(total: number) {
+  const calls: Array<{ limit: number; offset: number }> = [];
+  const api = apiWithStub((_path, options) => {
+    const { query } = options as { query: { limit: number; offset: number } };
+    calls.push(query);
+    const end = Math.min(query.offset + query.limit, total);
+    return {
+      trophyTitles: Array.from({ length: end - query.offset }, (_, i) => ({
+        npCommunicationId: `NPWR${query.offset + i}`,
+        lastUpdatedDateTime: new Date(
+          NEWEST_UPDATE - (query.offset + i) * DAY_MS,
+        ).toISOString(),
+      })),
+      totalItemCount: total,
+      ...(end < total ? { nextOffset: end } : {}),
+    };
+  });
+  return { api, calls };
+}
+
+test("getTrophyTitlesUpdatedSince reads no further back than the moment asked for", async () => {
+  const { api, calls } = trophyTitlesByRecency(250);
+
+  const titles = await api.getTrophyTitlesUpdatedSince(
+    "42",
+    NEWEST_UPDATE - 2.5 * DAY_MS,
+  );
+
+  assert.deepEqual(
+    titles.map((title) => title.npCommunicationId),
+    ["NPWR0", "NPWR1", "NPWR2"],
+  );
+  assert.deepEqual(calls, [{ limit: 100, offset: 0 }]);
+});
+
+test("getTrophyTitlesUpdatedSince keeps reading while a whole page is recent enough", async () => {
+  const { api, calls } = trophyTitlesByRecency(250);
+
+  const titles = await api.getTrophyTitlesUpdatedSince(
+    "me",
+    NEWEST_UPDATE - 149.5 * DAY_MS,
+  );
+
+  assert.equal(titles.length, 150);
+  assert.equal(titles.at(-1)?.npCommunicationId, "NPWR149");
+  assert.deepEqual(calls, [
+    { limit: 100, offset: 0 },
+    { limit: 100, offset: 100 },
+  ]);
+});
+
+test("getTrophyTitlesUpdatedSince stops at the end of a list that is recent throughout", async () => {
+  const { api, calls } = trophyTitlesByRecency(100);
+
+  const titles = await api.getTrophyTitlesUpdatedSince("me", 0);
+
+  assert.equal(titles.length, 100);
+  assert.deepEqual(calls, [{ limit: 100, offset: 0 }]);
+});
+
+test("getTrophyTitlesUpdatedSince reads a list PSN returns nothing for as empty", async () => {
+  const api = apiWithStub(() => ({}));
+  assert.deepEqual(await api.getTrophyTitlesUpdatedSince("42", 0), []);
+});
+
+/** The query a persisted GraphQL request carried, as the HTTP client got it. */
+function graphqlQuery(options: unknown) {
+  const { api, headers, query } = options as {
+    api: string;
+    headers: Record<string, string>;
+    query: { operationName: string; variables: string; extensions: string };
+  };
+  return {
+    api,
+    headers,
+    operationName: query.operationName,
+    variables: JSON.parse(query.variables) as Record<string, unknown>,
+    extensions: JSON.parse(query.extensions) as Record<string, unknown>,
+  };
+}
+
+test("getAllPurchasedGames reads the whole library, 1000 games at a time, without play time", async () => {
+  const total = 1500;
+  const requests: Array<{ path: string; variables: Record<string, unknown> }> =
+    [];
+  const api = apiWithStub((path, options) => {
+    const { variables } = graphqlQuery(options);
+    requests.push({ path, variables });
+    const start = variables.start as number;
+    const size = Math.min(variables.size as number, total - start);
+    return {
+      data: {
+        purchasedTitlesRetrieve: {
+          games: Array.from({ length: size }, (_, i) => ({
+            titleId: `GAME${start + i}`,
+          })),
+          pageInfo: {
+            isLast: start + size >= total,
+            offset: start,
+            size,
+            totalCount: total,
+          },
+        },
+      },
+    };
+  });
+
+  const games = await api.getAllPurchasedGames();
+
+  assert.equal(games.length, 1500);
+  assert.equal(games.at(-1)?.titleId, "GAME1499");
+  // Only the library is read: no play history lookups.
+  assert.deepEqual(
+    requests.map(({ path, variables }) => [
+      path,
+      variables.size,
+      variables.start,
+    ]),
+    [
+      ["/graphql/v1/op", 1000, 0],
+      ["/graphql/v1/op", 1000, 1000],
+    ],
+  );
+  assert.deepEqual(requests[0].variables, {
+    isActive: true,
+    platform: ["ps4", "ps5"],
+    size: 1000,
+    start: 0,
+    sortBy: "ACTIVE_DATE",
+    sortDirection: "desc",
+  });
+});
+
+const WISHLISTED = {
+  __typename: "Product",
+  id: "EP0001-PPSA00001_00-0000000000000001",
+  name: "Example Game",
+  platforms: ["PS5"],
+  boxArt: { url: "https://img.example/1.png" },
+  price: {
+    basePrice: "€59,99",
+    discountedPrice: "€29,99",
+    discountText: "-50%",
+  },
+  localizedStoreDisplayClassification: "Full Game",
+};
+
+test("getWishlist runs the wishlist's persisted query on the authenticated web API", async () => {
+  const requests: Array<ReturnType<typeof graphqlQuery> & { path: string }> =
+    [];
+  const api = apiWithStub((path, options) => {
+    requests.push({ path, ...graphqlQuery(options) });
+    return { data: { storeWishlistSecure: [WISHLISTED] } };
+  });
+
+  assert.deepEqual(await api.getWishlist(), [WISHLISTED]);
+  assert.deepEqual(requests, [
+    {
+      path: "/graphql/v1/op",
+      api: "web",
+      headers: { "apollo-require-preflight": "true" },
+      operationName: "storeRetrieveWishlist",
+      variables: {},
+      extensions: {
+        persistedQuery: {
+          version: 1,
+          sha256Hash:
+            "1fa88dd6c70279e3d914f7ba535b2558a7e45821d030cb2a63a8e450963d12c3",
+        },
+      },
+    },
+  ]);
+});
+
+test("getWishlist keeps an item PSN cannot price, whatever error comes with it", async () => {
+  const unpriced = { ...WISHLISTED, id: "EP0002-CUSA00002_00-X", price: null };
+  const api = apiWithStub(() => ({
+    data: { storeWishlistSecure: [WISHLISTED, unpriced, null] },
+    errors: [
+      { message: "Product not available for [EP0002-CUSA00002_00-X, NL, nl]" },
+    ],
+  }));
+
+  assert.deepEqual(await api.getWishlist(), [WISHLISTED, unpriced]);
+});
+
+test("getWishlist fails with PSN's reason when no wishlist comes back", async () => {
+  const denied = apiWithStub(() => ({
+    data: { storeWishlistSecure: null },
+    errors: [{ message: "Access denied! You need to be authorized." }],
+  }));
+  await assert.rejects(
+    denied.getWishlist(),
+    /^Error: PSN wishlist query failed: Access denied! You need to be authorized\.$/,
+  );
+
+  const empty = apiWithStub(() => ({}));
+  await assert.rejects(
+    empty.getWishlist(),
+    /^Error: PSN wishlist query failed: PSN returned no wishlist\.$/,
+  );
+});
+
+test("a persisted query PSN has retired is reported as needing an update", async () => {
+  const body = { message: "Query 1fa8 not whitelisted" };
+  const api = apiWithStub(() => {
+    throw new PsnApiError(
+      "PSN API request to /graphql/v1/op failed with HTTP 400: Query 1fa8 not whitelisted",
+      400,
+      body,
+    );
+  });
+
+  await assert.rejects(api.getWishlist(), (error) => {
+    assert.ok(error instanceof PsnApiError);
+    assert.equal(error.status, 400);
+    assert.equal(error.body, body);
+    assert.match(
+      error.message,
+      /HTTP 400: Query 1fa8 not whitelisted\. PSN has changed its storeRetrieveWishlist query, so psn-mcp needs updating\.$/,
+    );
+    return true;
+  });
+  await assert.rejects(
+    api.getAllPurchasedGames(),
+    /PSN has changed its getPurchasedGameList query, so psn-mcp needs updating\.$/,
+  );
+});
+
+test("a persisted query failing for another reason is passed on unchanged", async () => {
+  const failure = new PsnApiError("PSN API request failed with HTTP 503", 503);
+  const api = apiWithStub(() => {
+    throw failure;
+  });
+
+  await assert.rejects(api.getWishlist(), (error) => error === failure);
+});

@@ -1,9 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  compareTrophies,
   findGames,
   getFriendsPresence,
+  getRecentTrophies,
   getTrophyProgress,
+  getWishlist,
   resolveFriendProfiles,
 } from "../tools.js";
 import type { PsnApi } from "../psn/api.js";
@@ -12,9 +15,11 @@ import type {
   BasicPresence,
   GameTrophyTitle,
   PlayedGame,
+  PurchasedGame,
   Trophy,
   TrophyTitle,
   UserProfile,
+  WishlistItem,
 } from "../psn/types.js";
 
 function psnStub(
@@ -622,16 +627,26 @@ function findGamesStub({
   playedGames = [] as PlayedGame[] | Error,
   trophyTitles = [] as TrophyTitle[] | Error,
   setsByTitleId = {} as Record<string, GameTrophyTitle[]>,
+  purchasedGames = [] as PurchasedGame[] | Error,
+  /** What the user reference resolves to, and the signed-in account's id. */
+  accountId = "42",
+  ownAccountId = "42",
 } = {}) {
   const lookups: unknown[][] = [];
+  const reads = { purchased: 0 };
   const list = async <T>(value: T[] | Error) => {
     if (value instanceof Error) throw value;
     return value;
   };
   const psn = {
-    resolveAccountId: async () => "42",
+    resolveAccountId: async () => accountId,
+    getOwnAccountId: async () => ownAccountId,
     getAllPlayedGames: () => list(playedGames),
     getAllTrophyTitles: () => list(trophyTitles),
+    getAllPurchasedGames: () => {
+      reads.purchased++;
+      return list(purchasedGames);
+    },
     getTrophySetsByTitleId: async (accountId: string, ids: string[]) => {
       lookups.push([accountId, ids]);
       return new Map(
@@ -641,7 +656,7 @@ function findGamesStub({
       );
     },
   } as unknown as Parameters<typeof findGames>[0];
-  return { psn, lookups };
+  return { psn, lookups, reads };
 }
 
 const ASTRO_BOT_SET = trophyTitle(
@@ -984,4 +999,965 @@ test("findGames rejects a query with no letters or digits before contacting PSN"
       /at least one letter or digit/,
     );
   }
+});
+
+function purchase(
+  titleId: string,
+  name: string,
+  extra: Partial<PurchasedGame> = {},
+): PurchasedGame {
+  return {
+    titleId,
+    name,
+    platform: titleId.startsWith("PPSA") ? "PS5" : "PS4",
+    productId: `EP0001-${titleId}-0000000000000000`,
+    entitlementId: `entitlement-${titleId}`,
+    membership: "NONE",
+    ...extra,
+  };
+}
+
+test("findGames leaves the purchased library unread unless asked to search it", async () => {
+  const { psn, reads } = findGamesStub({
+    playedGames: [played("PPSA00001_00", "ASTRO BOT", "2026-12-02T08:00:00Z")],
+    purchasedGames: [purchase("PPSA00001_00", "ASTRO BOT")],
+  });
+
+  const result = await findGames(psn, "me", { query: "astro", limit: 10 });
+
+  assert.equal(reads.purchased, 0);
+  assert.equal("purchasedGamesChecked" in result, false);
+  assert.equal("purchased" in result.games[0], false);
+});
+
+test("findGames with includePurchased finds a game bought and never started", async () => {
+  const { psn, lookups, reads } = findGamesStub({
+    playedGames: [played("PPSA00001_00", "ASTRO BOT", "2026-12-02T08:00:00Z")],
+    trophyTitles: [ASTRO_BOT_SET],
+    purchasedGames: [
+      purchase("PPSA00020_00", "FINAL FANTASY VII REBIRTH"),
+      purchase("PPSA00001_00", "ASTRO BOT"),
+    ],
+  });
+
+  const result = await findGames(psn, "me", {
+    query: "final fantasy",
+    limit: 10,
+    includePurchased: true,
+  });
+
+  assert.equal(reads.purchased, 1);
+  // PSN maps a title id to trophies only once the game has been played.
+  assert.deepEqual(lookups, [["42", []]]);
+  assert.deepEqual(result, {
+    query: "final fantasy",
+    games: [
+      {
+        name: "FINAL FANTASY VII REBIRTH",
+        titleId: "PPSA00020_00",
+        purchased: [
+          {
+            productId: "EP0001-PPSA00020_00-0000000000000000",
+            platform: "PS5",
+            membership: "NONE",
+          },
+        ],
+      },
+    ],
+    truncated: false,
+    playedGamesChecked: 1,
+    trophyTitlesChecked: 1,
+    purchasedGamesChecked: 2,
+  });
+});
+
+test("findGames adds a played game's library entries and matches on the names the library gives it", async () => {
+  const { psn } = findGamesStub({
+    playedGames: [played("PPSA00009_00", "ELDEN RING", "2026-12-10T08:00:00Z")],
+    purchasedGames: [
+      purchase("PPSA00009_00", "ELDEN RING Deluxe Edition", {
+        productId: "EP0001-PPSA00009_00-DELUXE0000000000",
+        membership: "PS_PLUS",
+      }),
+      purchase("PPSA00009_00", "ELDEN RING"),
+      // PSN lists the same product twice; it is reported once.
+      purchase("PPSA00009_00", "ELDEN RING"),
+    ],
+  });
+
+  const result = await findGames(psn, "me", {
+    query: "deluxe",
+    limit: 10,
+    includePurchased: true,
+  });
+
+  assert.deepEqual(result.games, [
+    {
+      name: "ELDEN RING",
+      titleId: "PPSA00009_00",
+      category: "ps5_native_game",
+      playDuration: "PT5H",
+      playCount: 3,
+      firstPlayedDateTime: "2020-01-01T00:00:00Z",
+      lastPlayedDateTime: "2026-12-10T08:00:00Z",
+      purchased: [
+        {
+          productId: "EP0001-PPSA00009_00-DELUXE0000000000",
+          name: "ELDEN RING Deluxe Edition",
+          platform: "PS5",
+          membership: "PS_PLUS",
+        },
+        {
+          productId: "EP0001-PPSA00009_00-0000000000000000",
+          platform: "PS5",
+          membership: "NONE",
+        },
+      ],
+    },
+  ]);
+  assert.equal(result.purchasedGamesChecked, 3);
+});
+
+test("findGames lists a never-started game after played games that match as well", async () => {
+  const { psn } = findGamesStub({
+    playedGames: [
+      played(
+        "CUSA00002_00",
+        "ASTRO BOT Rescue Mission",
+        "2019-05-01T10:00:00Z",
+      ),
+    ],
+    purchasedGames: [
+      purchase("PPSA00021_00", "ASTRO BOT Deluxe"),
+      purchase("PPSA00001_00", "ASTRO BOT"),
+    ],
+  });
+
+  const result = await findGames(psn, "me", {
+    query: "astro bot",
+    limit: 2,
+    includePurchased: true,
+  });
+
+  assert.deepEqual(
+    result.games.map((game) => game.name),
+    // The exact name first; then the phrase matches, the played one leading.
+    ["ASTRO BOT", "ASTRO BOT Rescue Mission"],
+  );
+  assert.equal(result.truncated, true);
+});
+
+test("findGames searches a purchased library only for the authenticated account", async () => {
+  const other = findGamesStub({ accountId: "77", ownAccountId: "42" });
+  await assert.rejects(
+    findGames(other.psn, "Some_Player", {
+      query: "astro",
+      limit: 10,
+      includePurchased: true,
+    }),
+    /includePurchased searches the authenticated account's own purchased library/,
+  );
+  assert.equal(other.reads.purchased, 0);
+  assert.deepEqual(other.lookups, [], "nothing is read for a refused search");
+
+  // The signed-in account named by its own id is the same account as "me".
+  const own = findGamesStub({
+    accountId: "42",
+    ownAccountId: "42",
+    purchasedGames: [purchase("PPSA00001_00", "ASTRO BOT")],
+  });
+  const result = await findGames(own.psn, "42", {
+    query: "astro",
+    limit: 10,
+    includePurchased: true,
+  });
+  assert.equal(result.games.length, 1);
+});
+
+test("findGames reports an unreadable purchased library next to the other matches", async () => {
+  const { psn } = findGamesStub({
+    playedGames: [played("PPSA00001_00", "ASTRO BOT", "2026-12-02T08:00:00Z")],
+    purchasedGames: new Error("PSN purchased games query failed: boom"),
+  });
+
+  const result = await findGames(psn, "me", {
+    query: "astro",
+    limit: 10,
+    includePurchased: true,
+  });
+
+  assert.equal(result.games.length, 1);
+  assert.equal("purchasedGamesChecked" in result, false);
+  assert.equal(
+    result.purchasedGamesError,
+    "Purchased library unavailable: PSN purchased games query failed: boom",
+  );
+});
+
+// ---- Recent trophies ------------------------------------------------------
+
+const NOW = Date.parse("2026-12-21T12:00:00Z");
+
+function earnedTrophy(
+  trophyId: number,
+  earnedDateTime: string | undefined,
+  trophyType: Trophy["trophyType"] = "bronze",
+): Trophy {
+  return {
+    trophyId,
+    trophyHidden: false,
+    trophyType,
+    earned: earnedDateTime !== undefined,
+    ...(earnedDateTime ? { earnedDateTime } : {}),
+    trophyRare: 2,
+    trophyEarnedRate: "40.0",
+  };
+}
+
+function trophyDefinition(trophyId: number, trophyName: string): Trophy {
+  return {
+    trophyId,
+    trophyHidden: false,
+    trophyType: "bronze",
+    trophyName,
+    trophyDetail: `How to earn ${trophyName}.`,
+    trophyIconUrl: `https://example.test/${trophyId}.png`,
+    trophyGroupId: "default",
+  };
+}
+
+interface RecentGame {
+  title: TrophyTitle;
+  states: Trophy[] | Error;
+  definitions?: Trophy[] | Error;
+}
+
+/** An account's trophy titles, newest first, with its trophies in each. */
+function recentTrophiesStub(games: RecentGame[]) {
+  const calls = {
+    getTrophyTitlesUpdatedSince: [] as unknown[][],
+    getAllEarnedTrophies: [] as unknown[][],
+    getAllTitleTrophies: [] as unknown[][],
+  };
+  const gameFor = (npCommunicationId: string) =>
+    games.find((game) => game.title.npCommunicationId === npCommunicationId)!;
+  const list = (trophies: Trophy[] | Error) => {
+    if (trophies instanceof Error) throw trophies;
+    return {
+      trophySetVersion: "01.00",
+      hasTrophyGroups: false,
+      trophies,
+      totalItemCount: trophies.length,
+    };
+  };
+  const psn = {
+    resolveAccountId: async () => "42",
+    getTrophyTitlesUpdatedSince: async (accountId: string, since: number) => {
+      calls.getTrophyTitlesUpdatedSince.push([accountId, since]);
+      return games
+        .map((game) => game.title)
+        .filter((title) => Date.parse(title.lastUpdatedDateTime) >= since);
+    },
+    getAllEarnedTrophies: async (...args: unknown[]) => {
+      calls.getAllEarnedTrophies.push(args);
+      return list(gameFor(args[1] as string).states);
+    },
+    getAllTitleTrophies: async (...args: unknown[]) => {
+      calls.getAllTitleTrophies.push(args);
+      return list(gameFor(args[0] as string).definitions ?? []);
+    },
+  } as unknown as Parameters<typeof getRecentTrophies>[0];
+  return { psn, calls };
+}
+
+const GAME_A: RecentGame = {
+  title: trophyTitle("NPWR00001_00", "Game A", "2026-12-20T09:00:00Z"),
+  states: [
+    earnedTrophy(1, "2026-12-20T09:00:00Z", "gold"),
+    earnedTrophy(2, "2026-12-10T09:00:00Z"),
+    earnedTrophy(3, undefined),
+  ],
+  definitions: [
+    trophyDefinition(1, "Champion"),
+    trophyDefinition(2, "Earlier"),
+    trophyDefinition(3, "Not Yet"),
+  ],
+};
+const GAME_B: RecentGame = {
+  title: trophyTitle("NPWR00002_00", "Game B", "2026-12-18T20:00:00Z", "PS4"),
+  states: [
+    earnedTrophy(5, "2026-12-16T08:00:00Z"),
+    earnedTrophy(0, "2026-12-18T20:00:00Z", "silver"),
+  ],
+  definitions: [trophyDefinition(0, "Opening"), trophyDefinition(5, "Detour")],
+};
+// Outside a seven-day window.
+const GAME_C: RecentGame = {
+  title: trophyTitle("NPWR00003_00", "Game C", "2026-12-01T10:00:00Z"),
+  states: [earnedTrophy(1, "2026-12-01T10:00:00Z")],
+  definitions: [trophyDefinition(1, "Long Ago")],
+};
+
+test("getRecentTrophies lists the trophies earned in the window across games, newest first", async () => {
+  const { psn, calls } = recentTrophiesStub([GAME_A, GAME_B, GAME_C]);
+
+  const result = await getRecentTrophies(
+    psn,
+    "Some_Player",
+    { days: 7, limit: 25 },
+    NOW,
+  );
+
+  const since = Date.parse("2026-12-14T12:00:00Z");
+  assert.deepEqual(calls.getTrophyTitlesUpdatedSince, [["42", since]]);
+  assert.deepEqual(calls.getAllEarnedTrophies, [
+    ["42", "NPWR00001_00", "trophy2"],
+    ["42", "NPWR00002_00", "trophy"],
+  ]);
+  assert.deepEqual(calls.getAllTitleTrophies, [
+    ["NPWR00001_00", "trophy2"],
+    ["NPWR00002_00", "trophy"],
+  ]);
+  const gameA = {
+    trophyTitleName: "Game A",
+    trophyTitlePlatform: "PS5",
+    npCommunicationId: "NPWR00001_00",
+    npServiceName: "trophy2",
+  };
+  const gameB = {
+    trophyTitleName: "Game B",
+    trophyTitlePlatform: "PS4",
+    npCommunicationId: "NPWR00002_00",
+    npServiceName: "trophy",
+  };
+  assert.deepEqual(result, {
+    since: "2026-12-14T12:00:00.000Z",
+    earnedCount: 3,
+    earnedTrophies: { bronze: 1, silver: 1, gold: 1, platinum: 0 },
+    games: [
+      { ...gameA, earnedCount: 1, progress: 40 },
+      { ...gameB, earnedCount: 2, progress: 40 },
+    ],
+    trophies: [
+      {
+        trophyId: 1,
+        trophyHidden: false,
+        trophyType: "gold",
+        trophyName: "Champion",
+        trophyDetail: "How to earn Champion.",
+        trophyGroupId: "default",
+        earnedDateTime: "2026-12-20T09:00:00Z",
+        trophyRare: 2,
+        trophyEarnedRate: "40.0",
+        ...gameA,
+      },
+      {
+        trophyId: 0,
+        trophyHidden: false,
+        trophyType: "silver",
+        trophyName: "Opening",
+        trophyDetail: "How to earn Opening.",
+        trophyGroupId: "default",
+        earnedDateTime: "2026-12-18T20:00:00Z",
+        trophyRare: 2,
+        trophyEarnedRate: "40.0",
+        ...gameB,
+      },
+      {
+        trophyId: 5,
+        trophyHidden: false,
+        trophyType: "bronze",
+        trophyName: "Detour",
+        trophyDetail: "How to earn Detour.",
+        trophyGroupId: "default",
+        earnedDateTime: "2026-12-16T08:00:00Z",
+        trophyRare: 2,
+        trophyEarnedRate: "40.0",
+        ...gameB,
+      },
+    ],
+    truncated: false,
+    gamesChecked: 2,
+  });
+});
+
+test("getRecentTrophies narrows the list with limit, not the counts, and reads names only for listed games", async () => {
+  const { psn, calls } = recentTrophiesStub([GAME_A, GAME_B, GAME_C]);
+
+  const result = await getRecentTrophies(psn, "me", { days: 7, limit: 1 }, NOW);
+
+  assert.deepEqual(
+    result.trophies.map((trophy) => trophy.trophyName),
+    ["Champion"],
+  );
+  assert.equal(result.truncated, true);
+  assert.equal(result.earnedCount, 3);
+  assert.equal(result.games.length, 2);
+  assert.deepEqual(calls.getAllTitleTrophies, [["NPWR00001_00", "trophy2"]]);
+});
+
+test("getRecentTrophies leaves out a game that changed in the window with nothing earned in it", async () => {
+  const synced: RecentGame = {
+    title: trophyTitle("NPWR00009_00", "Synced", "2026-12-19T10:00:00Z"),
+    states: [
+      earnedTrophy(1, "2025-01-01T10:00:00Z"),
+      earnedTrophy(2, undefined),
+    ],
+  };
+  const { psn, calls } = recentTrophiesStub([GAME_A, synced]);
+
+  const result = await getRecentTrophies(
+    psn,
+    "me",
+    { days: 7, limit: 25 },
+    NOW,
+  );
+
+  assert.deepEqual(
+    result.games.map((game) => game.trophyTitleName),
+    ["Game A"],
+  );
+  assert.equal(result.earnedCount, 1);
+  assert.equal(result.gamesChecked, 2);
+  assert.deepEqual(calls.getAllTitleTrophies, [["NPWR00001_00", "trophy2"]]);
+});
+
+test("getRecentTrophies reports no trophies, without reading any game, when nothing changed", async () => {
+  const { psn, calls } = recentTrophiesStub([GAME_C]);
+
+  const result = await getRecentTrophies(
+    psn,
+    "me",
+    { days: 7, limit: 25 },
+    NOW,
+  );
+
+  assert.deepEqual(result, {
+    since: "2026-12-14T12:00:00.000Z",
+    earnedCount: 0,
+    earnedTrophies: { bronze: 0, silver: 0, gold: 0, platinum: 0 },
+    games: [],
+    trophies: [],
+    truncated: false,
+    gamesChecked: 0,
+  });
+  assert.deepEqual(calls.getAllEarnedTrophies, []);
+  assert.deepEqual(calls.getAllTitleTrophies, []);
+});
+
+test("getRecentTrophies reads the 50 most recently updated games and reports the rest", async () => {
+  const games = Array.from({ length: 53 }, (_, i): RecentGame => {
+    const earnedAt = new Date(NOW - (i + 1) * 3_600_000).toISOString();
+    return {
+      title: trophyTitle(`NPWR${i}`, `Game ${i}`, earnedAt),
+      states: [earnedTrophy(1, earnedAt)],
+      definitions: [trophyDefinition(1, `Trophy ${i}`)],
+    };
+  });
+  const { psn, calls } = recentTrophiesStub(games);
+
+  const result = await getRecentTrophies(
+    psn,
+    "me",
+    { days: 30, limit: 3 },
+    NOW,
+  );
+
+  assert.equal(result.gamesChecked, 50);
+  assert.equal(result.gamesNotChecked, 3);
+  assert.equal(result.earnedCount, 50);
+  assert.equal(calls.getAllEarnedTrophies.length, 50);
+  assert.equal(
+    calls.getAllEarnedTrophies.some(([, id]) => id === "NPWR50"),
+    false,
+    "the least recently updated games are the ones left out",
+  );
+  assert.deepEqual(
+    result.trophies.map((trophy) => trophy.trophyName),
+    ["Trophy 0", "Trophy 1", "Trophy 2"],
+  );
+  assert.equal(calls.getAllTitleTrophies.length, 3);
+});
+
+test("getRecentTrophies counts a game PSN will not report on instead of failing", async () => {
+  const hidden: RecentGame = {
+    title: trophyTitle("NPWR00007_00", "Hidden", "2026-12-19T10:00:00Z"),
+    states: new PsnApiError("Access denied", 403),
+  };
+  const unnamed: RecentGame = {
+    ...GAME_B,
+    definitions: new PsnApiError("Resource not found", 404),
+  };
+  const { psn } = recentTrophiesStub([GAME_A, hidden, unnamed]);
+
+  const result = await getRecentTrophies(
+    psn,
+    "me",
+    { days: 7, limit: 25 },
+    NOW,
+  );
+
+  assert.equal(result.gamesChecked, 3);
+  assert.equal(result.gamesUnavailable, 1);
+  assert.equal(result.earnedCount, 3);
+  assert.deepEqual(
+    result.trophies.map((trophy) => [trophy.trophyId, trophy.trophyName]),
+    // Game B's trophies are still listed, without the names PSN withheld.
+    [
+      [1, "Champion"],
+      [0, undefined],
+      [5, undefined],
+    ],
+  );
+});
+
+test("getRecentTrophies fails on an error that would fail every game", async () => {
+  for (const failure of [
+    new PsnApiError("Too many requests", 429),
+    new PsnApiError("Unauthorized", 401),
+    new Error("fetch failed"),
+  ]) {
+    const { psn } = recentTrophiesStub([
+      GAME_A,
+      { ...GAME_B, states: failure },
+    ]);
+    await assert.rejects(
+      getRecentTrophies(psn, "me", { days: 7, limit: 25 }, NOW),
+      (error) => error === failure,
+    );
+  }
+});
+
+// ---- Trophy comparison ----------------------------------------------------
+
+// The other player has trophies 1, 2 and 3 of the example game; STATES has
+// the first player on 1 and 4.
+const OTHER_STATES: Trophy[] = STATES.map((state) => {
+  const { earnedDateTime: _, ...unearned } = state;
+  return [1, 2, 3].includes(state.trophyId)
+    ? { ...unearned, earned: true, earnedDateTime: "2026-11-20T18:00:00Z" }
+    : { ...unearned, earned: false };
+});
+
+/**
+ * Two accounts and a game. "me" is account 1 and "Friend" resolves to
+ * account 2; `sets` and `states` are keyed by account id, and an account
+ * missing from `states` has no trophy record in the game.
+ */
+function compareStub({
+  sets = { "1": [EXAMPLE_SET], "2": [EXAMPLE_SET] } as Record<
+    string,
+    GameTrophyTitle[]
+  >,
+  states = { "1": STATES, "2": OTHER_STATES } as Record<string, Trophy[]>,
+} = {}) {
+  const calls: Record<string, unknown[][]> = {
+    getGameTrophyTitles: [],
+    getTrophyGroups: [],
+    getAllTitleTrophies: [],
+    getAllEarnedTrophies: [],
+  };
+  const idOf = (accountId: string) => (accountId === "me" ? "1" : accountId);
+  const list = (trophies: Trophy[]) => ({
+    trophySetVersion: "01.00",
+    hasTrophyGroups: true,
+    trophies,
+    totalItemCount: trophies.length,
+  });
+  const psn = {
+    resolveAccountId: async (user: string) =>
+      ({ Friend: "2", Me_Online: "1" })[user] ?? user,
+    getOwnAccountId: async () => "1",
+    getGameTrophyTitles: async (accountId: string, ids: string[]) => {
+      calls.getGameTrophyTitles.push([accountId, ids]);
+      return {
+        titles: [
+          { npTitleId: ids[0], trophyTitles: sets[idOf(accountId)] ?? [] },
+        ],
+      };
+    },
+    getTrophyGroups: async (...args: unknown[]) => {
+      calls.getTrophyGroups.push(args);
+      return {
+        trophyTitleName: "Example Game",
+        trophyTitlePlatform: "PS5",
+        trophyGroups: [],
+      };
+    },
+    getAllTitleTrophies: async (...args: unknown[]) => {
+      calls.getAllTitleTrophies.push(args);
+      return list(DEFINITIONS);
+    },
+    getAllEarnedTrophies: async (accountId: string, ...rest: unknown[]) => {
+      calls.getAllEarnedTrophies.push([accountId, ...rest]);
+      const trophies = states[idOf(accountId)];
+      if (!trophies) throw new PsnApiError("Resource not found", 404);
+      return list(trophies);
+    },
+  } as unknown as Parameters<typeof compareTrophies>[0];
+  return { psn, calls };
+}
+
+const EXAMPLE_SET_REFERENCE = {
+  npCommunicationId: "NPWR00001_00",
+  npServiceName: "trophy2",
+  trophyGroupId: "all",
+} as const;
+
+test("compareTrophies lists what each user has earned that the other has not, most commonly earned first", async () => {
+  const { psn, calls } = compareStub();
+
+  const result = await compareTrophies(
+    psn,
+    "me",
+    "Friend",
+    EXAMPLE_SET_REFERENCE,
+  );
+
+  assert.deepEqual(
+    calls.getGameTrophyTitles,
+    [],
+    "no lookup when the set is named",
+  );
+  assert.deepEqual(calls.getTrophyGroups, [["NPWR00001_00", "trophy2"]]);
+  assert.deepEqual(calls.getAllTitleTrophies, [
+    ["NPWR00001_00", "trophy2", "all"],
+  ]);
+  assert.deepEqual(calls.getAllEarnedTrophies, [
+    ["me", "NPWR00001_00", "trophy2", "all"],
+    ["2", "NPWR00001_00", "trophy2", "all"],
+  ]);
+  assert.deepEqual(result, {
+    npCommunicationId: "NPWR00001_00",
+    npServiceName: "trophy2",
+    trophyTitleName: "Example Game",
+    trophyTitlePlatform: "PS5",
+    trophyCount: 5,
+    user: {
+      user: "me",
+      earnedCount: 2,
+      earnedTrophies: { bronze: 2, silver: 0, gold: 0, platinum: 0 },
+    },
+    otherUser: {
+      user: "Friend",
+      earnedCount: 3,
+      earnedTrophies: { bronze: 1, silver: 1, gold: 1, platinum: 0 },
+    },
+    earnedByBothCount: 1,
+    earnedByNeitherCount: 1,
+    earnedOnlyByUser: [
+      {
+        trophyId: 4,
+        trophyHidden: false,
+        trophyType: "bronze",
+        trophyName: "Islander",
+        trophyDetail: "Reach the island.",
+        trophyGroupId: "001",
+        earnedDateTime: "2026-12-05T09:30:00Z",
+        trophyRare: 2,
+        trophyEarnedRate: "40.2",
+      },
+    ],
+    earnedOnlyByOtherUser: [
+      {
+        trophyId: 2,
+        trophyHidden: true,
+        trophyType: "gold",
+        trophyName: "The End",
+        trophyDetail: "Finish the story.",
+        trophyGroupId: "default",
+        earnedDateTime: "2026-11-20T18:00:00Z",
+        trophyRare: 2,
+        trophyEarnedRate: "34.0",
+      },
+      {
+        trophyId: 3,
+        trophyHidden: false,
+        trophyType: "silver",
+        trophyName: "Collector",
+        trophyDetail: "Find every collectible.",
+        trophyGroupId: "default",
+        earnedDateTime: "2026-11-20T18:00:00Z",
+        trophyRare: 1,
+        trophyEarnedRate: "8.5",
+      },
+    ],
+  });
+});
+
+test("compareTrophies mirrors its lists when the users are swapped", async () => {
+  const { psn } = compareStub();
+
+  const result = await compareTrophies(
+    psn,
+    "Friend",
+    "me",
+    EXAMPLE_SET_REFERENCE,
+  );
+
+  assert.equal(result.user.user, "Friend");
+  assert.equal(result.user.earnedCount, 3);
+  assert.deepEqual(
+    result.earnedOnlyByUser.map((trophy) => trophy.trophyName),
+    ["The End", "Collector"],
+  );
+  assert.deepEqual(
+    result.earnedOnlyByOtherUser.map((trophy) => trophy.trophyName),
+    ["Islander"],
+  );
+});
+
+test("compareTrophies passes the trophy group on and finds a title id's trophy set through either user", async () => {
+  // PSN maps a title id to its trophy set only for an account that played it.
+  const { psn, calls } = compareStub({ sets: { "1": [], "2": [EXAMPLE_SET] } });
+
+  const result = await compareTrophies(psn, "me", "Friend", {
+    titleId: "PPSA00001_00",
+    trophyGroupId: "default",
+  });
+
+  assert.deepEqual(calls.getGameTrophyTitles, [
+    ["me", ["PPSA00001_00"]],
+    ["2", ["PPSA00001_00"]],
+  ]);
+  assert.deepEqual(calls.getAllTitleTrophies, [
+    ["NPWR00001_00", "trophy2", "default"],
+  ]);
+  assert.deepEqual(calls.getAllEarnedTrophies, [
+    ["me", "NPWR00001_00", "trophy2", "default"],
+    ["2", "NPWR00001_00", "trophy2", "default"],
+  ]);
+  assert.equal(result.npCommunicationId, "NPWR00001_00");
+});
+
+test("compareTrophies asks only the first user when their record names the trophy set", async () => {
+  const { psn, calls } = compareStub();
+
+  await compareTrophies(psn, "me", "Friend", {
+    titleId: "PPSA00001_00",
+    trophyGroupId: "all",
+  });
+
+  assert.deepEqual(calls.getGameTrophyTitles, [["me", ["PPSA00001_00"]]]);
+});
+
+test("compareTrophies reports a title id neither user has a trophy set for", async () => {
+  const { psn, calls } = compareStub({ sets: {} });
+
+  await assert.rejects(
+    compareTrophies(psn, "me", "Friend", {
+      titleId: "PPSA00001_00",
+      trophyGroupId: "all",
+    }),
+    /No trophy set found for title id "PPSA00001_00"/,
+  );
+  assert.deepEqual(calls.getAllEarnedTrophies, []);
+});
+
+test("compareTrophies refuses to compare an account with itself", async () => {
+  const { psn, calls } = compareStub();
+
+  for (const [user, otherUser] of [
+    ["me", "me"],
+    // The signed-in account by its own id or online id.
+    ["me", "1"],
+    ["Me_Online", "me"],
+    // Two references that resolve to one account.
+    ["Friend", "2"],
+  ]) {
+    await assert.rejects(
+      compareTrophies(psn, user, otherUser, EXAMPLE_SET_REFERENCE),
+      /user and otherUser are the same account/,
+      `${user} / ${otherUser}`,
+    );
+  }
+  assert.deepEqual(calls.getAllEarnedTrophies, [], "no trophies are read");
+});
+
+test("compareTrophies names the user PSN has no trophy record for", async () => {
+  const withoutFriend = compareStub({ states: { "1": STATES } });
+  await assert.rejects(
+    compareTrophies(withoutFriend.psn, "me", "Friend", EXAMPLE_SET_REFERENCE),
+    /^Error: PSN has no trophy record for "Friend" in "Example Game" \(NPWR00001_00\): they have not played this version of the game/,
+  );
+
+  const withoutMe = compareStub({ states: { "2": OTHER_STATES } });
+  await assert.rejects(
+    compareTrophies(withoutMe.psn, "me", "Friend", EXAMPLE_SET_REFERENCE),
+    /PSN has no trophy record for "me" in "Example Game"/,
+  );
+});
+
+test("compareTrophies requires a game before contacting PSN", async () => {
+  const psn = {
+    resolveAccountId: async () => {
+      throw new Error("unexpected PSN call");
+    },
+  } as unknown as Parameters<typeof compareTrophies>[0];
+
+  await assert.rejects(
+    compareTrophies(psn, "me", "Friend", { trophyGroupId: "all" }),
+    /Pass a titleId, or an npCommunicationId with its npServiceName/,
+  );
+  await assert.rejects(
+    compareTrophies(psn, "me", "Friend", {
+      npCommunicationId: "NPWR00001_00",
+      trophyGroupId: "all",
+    }),
+    /npServiceName is required with npCommunicationId/,
+  );
+});
+
+// ---- Wishlist --------------------------------------------------------------
+
+const WISHLIST: WishlistItem[] = [
+  {
+    __typename: "Product",
+    id: "EP0001-PPSA00001_00-0000000000000001",
+    name: "Discounted Game",
+    platforms: ["PS5"],
+    boxArt: { url: "https://img.example/1.png" },
+    price: {
+      basePrice: "€79,99",
+      discountedPrice: "€55,99",
+      discountText: "-30%",
+      isFree: false,
+      isExclusive: false,
+      isTiedToSubscription: false,
+      serviceBranding: ["NONE"],
+    },
+    localizedStoreDisplayClassification: "Full Game",
+  },
+  {
+    __typename: "Product",
+    id: "EP0002-CUSA00002_00-0000000000000002",
+    name: "Full Price Game",
+    platforms: ["PS4", "PS5"],
+    boxArt: { url: "https://img.example/2.png" },
+    price: {
+      basePrice: "€29,99",
+      discountedPrice: "€29,99",
+      discountText: null,
+      isFree: false,
+      isExclusive: false,
+      isTiedToSubscription: false,
+      serviceBranding: ["NONE"],
+    },
+    localizedStoreDisplayClassification: "Full Game",
+  },
+  {
+    __typename: "Product",
+    id: "EP0003-PPSA00003_00-0000000000000003",
+    name: "Members' Discount Game",
+    platforms: ["PS5"],
+    boxArt: null,
+    price: {
+      basePrice: "€14,99",
+      discountedPrice: "€7,49",
+      discountText: "-50%",
+      isFree: false,
+      isExclusive: false,
+      isTiedToSubscription: false,
+      serviceBranding: ["PS_PLUS"],
+    },
+    localizedStoreDisplayClassification: "Full Game",
+  },
+  // A game with no product to buy yet, and one the store cannot price.
+  { __typename: "Concept", id: "10002684", name: "Unreleased Game" },
+  {
+    __typename: "Product",
+    id: "EP0005-PPSA00005_00-0000000000000005",
+    name: "Delisted Game",
+    platforms: null,
+    price: null,
+    localizedStoreDisplayClassification: null,
+  },
+];
+
+function wishlistStub(items = WISHLIST) {
+  return { getWishlist: async () => items } as Parameters<
+    typeof getWishlist
+  >[0];
+}
+
+test("getWishlist returns the wishlist as store items and counts what is on sale", async () => {
+  const result = await getWishlist(wishlistStub(), { onSaleOnly: false });
+
+  // Compared as the JSON a client receives, which drops absent fields.
+  assert.deepEqual(JSON.parse(JSON.stringify(result)), {
+    totalItemCount: 5,
+    onSaleCount: 2,
+    items: [
+      {
+        productId: "EP0001-PPSA00001_00-0000000000000001",
+        name: "Discounted Game",
+        type: "Full Game",
+        platforms: ["PS5"],
+        price: {
+          basePrice: "€79,99",
+          discountedPrice: "€55,99",
+          discountText: "-30%",
+          isFree: false,
+          isTiedToSubscription: false,
+        },
+        imageUrl: "https://img.example/1.png",
+      },
+      {
+        productId: "EP0002-CUSA00002_00-0000000000000002",
+        name: "Full Price Game",
+        type: "Full Game",
+        platforms: ["PS4", "PS5"],
+        price: {
+          basePrice: "€29,99",
+          discountedPrice: "€29,99",
+          isFree: false,
+          isTiedToSubscription: false,
+        },
+        imageUrl: "https://img.example/2.png",
+      },
+      {
+        productId: "EP0003-PPSA00003_00-0000000000000003",
+        name: "Members' Discount Game",
+        type: "Full Game",
+        platforms: ["PS5"],
+        price: {
+          basePrice: "€14,99",
+          discountedPrice: "€7,49",
+          discountText: "-50%",
+          isFree: false,
+          isTiedToSubscription: false,
+          serviceBranding: ["PS_PLUS"],
+        },
+      },
+      { conceptId: "10002684", name: "Unreleased Game" },
+      {
+        productId: "EP0005-PPSA00005_00-0000000000000005",
+        name: "Delisted Game",
+      },
+    ],
+  });
+  assert.equal(
+    "price" in result.items[4],
+    false,
+    "an unpriced item has no price",
+  );
+});
+
+test("getWishlist narrows the list to what is on sale, not the counts", async () => {
+  const result = await getWishlist(wishlistStub(), { onSaleOnly: true });
+
+  assert.deepEqual(
+    result.items.map((item) => item.name),
+    ["Discounted Game", "Members' Discount Game"],
+  );
+  assert.equal(result.totalItemCount, 5);
+  assert.equal(result.onSaleCount, 2);
+});
+
+test("getWishlist reports an empty wishlist as empty", async () => {
+  assert.deepEqual(await getWishlist(wishlistStub([]), { onSaleOnly: true }), {
+    totalItemCount: 0,
+    onSaleCount: 0,
+    items: [],
+  });
 });
