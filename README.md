@@ -16,6 +16,10 @@ plain language.
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
 [![MCP](https://img.shields.io/badge/MCP-server-000000)](https://modelcontextprotocol.io)
 
+<br />
+
+<img src=".github/assets/demo.gif" width="800" alt="An MCP client using psn-mcp: it asks which Astro Bot trophies are still missing, which friends are online, and which top-rated games are on sale, and each answer comes back from one or two tool calls." />
+
 </div>
 
 ---
