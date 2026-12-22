@@ -18,7 +18,7 @@ jobs:
       fail-fast: false
       matrix:
         # Test the declared minimum (package.json engines / .nvmrc) and latest.
-        node-version: [24, latest]
+        node-version: [26, latest]
 
     steps:
       - name: Checkout

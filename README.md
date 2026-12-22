@@ -12,7 +12,7 @@ plain language.
 
 [![npm version](https://img.shields.io/npm/v/psn-mcp?color=0070d1&label=npm)](https://www.npmjs.com/package/psn-mcp)
 [![npm downloads](https://img.shields.io/npm/dm/psn-mcp?color=0070d1)](https://www.npmjs.com/package/psn-mcp)
-[![Node.js](https://img.shields.io/badge/node-%E2%89%A524.18-339933?logo=node.js&logoColor=white)](https://nodejs.org)
+[![Node.js](https://img.shields.io/badge/node-%E2%89%A526.15.1-339933?logo=node.js&logoColor=white)](https://nodejs.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
 [![MCP](https://img.shields.io/badge/MCP-server-000000)](https://modelcontextprotocol.io)
 
@@ -44,7 +44,7 @@ PlayStation mobile app does and talks directly to Sony's mobile and web APIs.
 
 ## 📦 Requirements
 
-- Node.js 24.18+
+- Node.js 26.15.1+
 - A PlayStation Network account (not needed for the store tools)
 
 ## 🚀 Usage with an MCP client

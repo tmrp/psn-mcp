@@ -235,7 +235,7 @@ async function openCdpSocket(url: string): Promise<CdpSocket> {
   ).WebSocket;
   if (!WebSocketCtor) {
     throw new Error(
-      "This Node.js runtime does not expose WebSocket. Use Node.js 24.18+ for browser login.",
+      "This Node.js runtime does not expose WebSocket. Use Node.js 26.15.1+ for browser login.",
     );
   }
 
