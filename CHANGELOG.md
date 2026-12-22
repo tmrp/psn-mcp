@@ -1,5 +1,11 @@
 # psn-mcp
 
+## 0.11.0
+
+### Minor Changes
+
+- [#113](https://github.com/tmrp/psn-mcp/pull/113) [`0c4a0d3`](https://github.com/tmrp/psn-mcp/commit/0c4a0d39934d05d5d0153eada296cc43d3843afb) Thanks [@tmrp](https://github.com/tmrp)! - Raise the minimum Node.js version to 26.15.1, the current LTS release. Node.js 24 is no longer tested or supported.
+
 ## 0.10.0
 
 ### Minor Changes
