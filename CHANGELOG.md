@@ -1,5 +1,11 @@
 # psn-mcp
 
+## 0.12.0
+
+### Minor Changes
+
+- [#115](https://github.com/tmrp/psn-mcp/pull/115) [`bb5fc77`](https://github.com/tmrp/psn-mcp/commit/bb5fc774359a04dfececf50ea0212e8b23579f18) Thanks [@tmrp](https://github.com/tmrp)! - Add psn_get_backlog to list the games in the authenticated account's digital library that it has never played, in a single call. A game is left out when any version of it was played, so a PS4 copy of a game finished on PS5 does not show up, and games the play history lacks are recognized by their trophies. Games are listed newest first, or by the store's community star rating with sortBy set to rating, and can be narrowed by platform and PlayStation Plus membership.
+
 ## 0.11.0
 
 ### Minor Changes
