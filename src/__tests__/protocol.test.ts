@@ -34,6 +34,7 @@ const EXPECTED_TOOLS = [
   "psn_compare_trophies",
   "psn_get_played_games",
   "psn_get_purchased_games",
+  "psn_get_backlog",
   "psn_get_wishlist",
   "psn_get_store_deals",
   "psn_get_store_product",
@@ -944,6 +945,71 @@ test("compare-trophies tool compares the authenticated account with another user
       assert.equal(result.isError, true, JSON.stringify(invalid));
     }
     assert.deepEqual(calls, [], "invalid input must not call PSN");
+  } finally {
+    await tool.close();
+  }
+});
+
+test("backlog tool lists the newest 25 unplayed games unrated unless asked otherwise", async () => {
+  let reads = 0;
+  const rated: string[] = [];
+  const psn = {
+    getAllPurchasedGames: async () => {
+      reads++;
+      return Array.from({ length: 30 }, (_, i) => ({
+        titleId: `PPSA${i}`,
+        name: `Game ${i}`,
+        platform: i % 2 ? "PS4" : "PS5",
+        productId: `P${i}`,
+        entitlementId: `E${i}`,
+        membership: i % 3 ? "NONE" : "PS_PLUS",
+      }));
+    },
+    getAllPlayedGames: async () => [{ titleId: "PPSA0", name: "Game 0" }],
+    getAllTrophyTitles: async () => [],
+    getProductRating: async (productId: string) => {
+      rated.push(productId);
+      return {
+        averageRating: 4,
+        totalRatingsCount: Number(productId.slice(1)),
+      };
+    },
+  } as unknown as PsnApi;
+  const tool = await serveTool(psn, "psn_get_backlog");
+
+  try {
+    const { data } = await tool.call({});
+    assert.equal(data.sortBy, "newest");
+    assert.equal(data.unplayedCount, 29);
+    assert.equal(data.games.length, 25);
+    assert.equal(data.games[0].name, "Game 1");
+    assert.equal(data.truncated, true);
+    assert.deepEqual(rated, []);
+
+    const best = await tool.call({
+      sortBy: "rating",
+      platform: ["ps5"],
+      membership: "PS_PLUS",
+      limit: 2,
+    });
+    assert.deepEqual(
+      best.data.games.map(({ name }: { name: string }) => name),
+      ["Game 24", "Game 18"],
+    );
+    assert.deepEqual(rated.sort(), ["P12", "P18", "P24", "P6"]);
+
+    for (const invalid of [
+      { sortBy: "price" },
+      { platform: [] },
+      { platform: ["ps3"] },
+      { membership: "EA_PLAY" },
+      { limit: 0 },
+      { limit: 501 },
+    ]) {
+      const result = await tool.call(invalid);
+      assert.equal(result.isError, true, JSON.stringify(invalid));
+    }
+    assert.equal(reads, 2, "invalid input must not call PSN");
   } finally {
     await tool.close();
   }
