@@ -165,6 +165,11 @@ export interface PlayedGame {
   firstPlayedDateTime?: string;
   lastPlayedDateTime?: string;
   playDuration?: string;
+  /**
+   * The game this title belongs to. `titleIds` lists every title sold as part
+   * of it: its PS4 and PS5 versions, regional releases, editions, and demos.
+   */
+  concept?: { id?: number; name?: string; titleIds?: string[] };
 }
 
 export interface PlayedGamesResponse {
@@ -214,6 +219,14 @@ export interface WishlistItem {
     serviceBranding?: string[] | null;
   } | null;
   localizedStoreDisplayClassification?: string | null;
+}
+
+/** The store community's rating of a product. */
+export interface ProductRating {
+  averageRating: number;
+  totalRatingsCount: number;
+  /** The store's classification, such as "FULL_GAME", "GAME_BUNDLE", or "DEMO". */
+  type?: string;
 }
 
 export interface PurchasedGamesPageInfo {

@@ -7,6 +7,7 @@ import type {
   GameTrophyTitlesResponse,
   PlayedGame,
   PlayedGamesResponse,
+  ProductRating,
   PurchasedGame,
   PurchasedGamesPageInfo,
   PurchasedGamesResponse,
@@ -41,6 +42,11 @@ const PURCHASED_GAMES_QUERY_HASH =
 // the selections sorted by name.
 const WISHLIST_QUERY_HASH =
   "1fa88dd6c70279e3d914f7ba535b2558a7e45821d030cb2a63a8e450963d12c3";
+// The SHA-256 of the query behind the star rating on store.playstation.com's
+// product pages, printed the same way, with its fragment before the query and
+// without the field the page marks `@client`.
+const PRODUCT_RATING_QUERY_HASH =
+  "799fa113378f699281e0eda3154c54e03d763f6a98ad9a1378d58b1c2cb76cec";
 
 /** PSN answers HTTP 400 to a bulk presence request for more than 100 accounts. */
 const PRESENCE_BATCH_SIZE = 100;
@@ -147,6 +153,16 @@ type PurchasedGamesGraphqlResponse = GraphqlResponse<{
 
 type WishlistGraphqlResponse = GraphqlResponse<{
   storeWishlistSecure?: Array<WishlistItem | null> | null;
+}>;
+
+type ProductRatingGraphqlResponse = GraphqlResponse<{
+  productRetrieve?: {
+    storeDisplayClassification?: string | null;
+    starRating?: {
+      averageRating?: number | null;
+      totalRatingsCount?: number | null;
+    } | null;
+  } | null;
 }>;
 
 function graphqlErrorDetails(response: GraphqlResponse<unknown>): string {
@@ -697,6 +713,34 @@ export class PsnApi {
       );
     }
     return items.filter((item): item is WishlistItem => Boolean(item?.id));
+  }
+
+  /**
+   * The store community's rating of a product, or undefined if the store has
+   * none, as for a product it no longer sells.
+   *
+   * Asked for as the signed-in account, so the product is looked up in the
+   * account's own store region: a store lists only its own region's products.
+   */
+  async getProductRating(
+    productId: string,
+  ): Promise<ProductRating | undefined> {
+    const response = await this.persistedQuery<ProductRatingGraphqlResponse>(
+      "wcaProductStarRatingRetrive", // Sony's spelling
+      PRODUCT_RATING_QUERY_HASH,
+      { productId },
+    );
+    // PSN reports a product the store does not list in `errors`, with HTTP 200.
+    const product = response?.data?.productRetrieve;
+    const rating = product?.starRating;
+    if (!rating?.averageRating) return undefined;
+    return {
+      averageRating: rating.averageRating,
+      totalRatingsCount: rating.totalRatingsCount ?? 0,
+      ...(product?.storeDisplayClassification
+        ? { type: product.storeDisplayClassification }
+        : {}),
+    };
   }
 
   /** Sony accepts NONE but returns an empty library, so filter raw pages here. */

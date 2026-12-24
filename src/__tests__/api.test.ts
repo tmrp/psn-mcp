@@ -842,6 +842,77 @@ test("getWishlist fails with PSN's reason when no wishlist comes back", async ()
   );
 });
 
+test("getProductRating reads a product's store rating with the signed-in account's own region", async () => {
+  const requests: Array<ReturnType<typeof graphqlQuery> & { path: string }> =
+    [];
+  const api = apiWithStub((path, options) => {
+    requests.push({ path, ...graphqlQuery(options) });
+    return {
+      data: {
+        productRetrieve: {
+          id: "EP0001-PPSA00001_00-X",
+          name: "Game",
+          storeDisplayClassification: "FULL_GAME",
+          starRating: {
+            averageRating: 4.62,
+            averageRatingForDisplay: "4.62",
+            ratingsDistribution: [],
+            totalRatingsCount: 69095,
+          },
+        },
+      },
+    };
+  });
+
+  assert.deepEqual(await api.getProductRating("EP0001-PPSA00001_00-X"), {
+    averageRating: 4.62,
+    totalRatingsCount: 69095,
+    type: "FULL_GAME",
+  });
+  // No locale header: PSN then uses the account's region, not PSN_STORE_LOCALE.
+  assert.deepEqual(requests, [
+    {
+      path: "/graphql/v1/op",
+      api: "web",
+      headers: { "apollo-require-preflight": "true" },
+      operationName: "wcaProductStarRatingRetrive",
+      variables: { productId: "EP0001-PPSA00001_00-X" },
+      extensions: {
+        persistedQuery: {
+          version: 1,
+          sha256Hash:
+            "799fa113378f699281e0eda3154c54e03d763f6a98ad9a1378d58b1c2cb76cec",
+        },
+      },
+    },
+  ]);
+});
+
+test("getProductRating reports no rating for a product the store does not list or nobody rated", async () => {
+  for (const response of [
+    {
+      data: { productRetrieve: null },
+      errors: [
+        {
+          message:
+            "Store Front: There is no required storefront for this product.",
+        },
+      ],
+    },
+    { data: { productRetrieve: { starRating: null } } },
+    {
+      data: {
+        productRetrieve: {
+          starRating: { averageRating: 0, totalRatingsCount: 0 },
+        },
+      },
+    },
+  ]) {
+    const api = apiWithStub(() => response);
+    assert.equal(await api.getProductRating("EP0001-X"), undefined);
+  }
+});
+
 test("a persisted query PSN has retired is reported as needing an update", async () => {
   const body = { message: "Query 1fa8 not whitelisted" };
   const api = apiWithStub(() => {

@@ -38,6 +38,7 @@ PlayStation mobile app does and talks directly to Sony's mobile and web APIs.
 - ⏱️ **Play history** — PS4/PS5 games with play counts and total durations
 - 🔎 **Game lookup** — find a game by name and get its ids, play time, and trophy progress, in one call
 - 🎮 **Purchased library** — digital PS4/PS5 games, including unplayed titles, with artwork and license metadata
+- 🗂️ **Backlog** — the games you own and have never played, newest or best rated first
 - 💝 **Wishlist** — your store wishlist with current prices, and what on it is on sale
 - 🛒 **Store** — deals, prices, discounts, and review scores, **no PSN account required**
 - 🔒 **Zero client deps** — pure TypeScript on Node `fetch`, credentials stored owner-only
@@ -125,6 +126,7 @@ tools start failing with an auth error, run the login flow again.
 | `psn_compare_trophies`     | Trophies each of two users has in a game that the other lacks      |
 | `psn_get_played_games`     | Played PS4/PS5 games with play counts and durations                |
 | `psn_get_purchased_games`  | Your digital PS4/PS5 library with artwork and entitlement metadata |
+| `psn_get_backlog`          | Games you own but have never played, newest or best rated first    |
 | `psn_get_wishlist`         | Your store wishlist with current prices and what is on sale        |
 | `psn_get_store_deals`      | Games on sale, with prices, discounts, and (optional) star ratings |
 | `psn_get_store_product`    | Store product details: price, discount, and community star rating  |
@@ -245,6 +247,31 @@ trophy record in the same trophy set, and a game's PS4 and PS5 versions have
 separate sets, so a player with no record is reported as an error that names
 them. The other player's trophies must be visible to you.
 
+`psn_get_backlog` lists the games in your digital library that you have never
+played, newest first. Set `sortBy: "rating"` to rank all of them by the store's
+community star rating instead; that costs a request per game, so it can take
+half a minute for a library of hundreds. `unplayedCount` covers every match,
+while `limit` (25 by default, at most 500) caps the list and `truncated` says
+when it did. `platform` and `membership` narrow it as in
+`psn_get_purchased_games`.
+
+A game counts as played if any version of it is in your play history, so
+finishing it on PS5 also covers a PS4 copy, or if it is in your trophy list,
+which covers games played on a PS Vita. Versions PSN does not link are matched
+by name, so a remake that shares its original's exact name counts as the same
+game. Unplayed copies of one game are listed together under `copies`. The
+library also holds demos, betas, and apps, and PSN does not mark them; the
+`type` that comes with a rating, such as `DEMO`, tells some of them apart. Games
+played on another account or only on disc are outside what it can see. If the
+play history cannot be read, the tool fails rather than call every game
+unplayed.
+
+Ratings are looked up in your account's own store region, whatever
+`PSN_STORE_LOCALE` is set to. A game the store no longer sells usually has none
+and comes last. `ratedCount` is how many have one. Up to 500 games are rated per
+call: `ratingsNotChecked` counts any left out, and `ratingsError` says why if
+requests failed.
+
 `psn_get_wishlist` lists the authenticated account's store wishlist with
 current prices, in the same shape as the store tools: `productId`, name, type,
 platforms, and price. `totalItemCount` and `onSaleCount` cover the whole
@@ -345,6 +372,10 @@ Calls `psn_get_purchased_games`, which includes play time by default.
 Calls `psn_find_game` with `includePurchased: true`, which finds the game in
 the library even if it was never started.
 
+> _"What do I own but have never played? Show me the best rated first."_
+
+Calls `psn_get_backlog` with `sortBy: "rating"`.
+
 #### 💝 Wishlist
 
 > _"Is anything on my wishlist on sale right now?"_
@@ -387,8 +418,9 @@ payloads the store server-renders into each product page's `__NEXT_DATA__`
 blob. Both are coupled to the store: a retired query hash or a changed page
 structure is returned as a tool error.
 
-The purchased library and the wishlist use the authenticated web GraphQL API's
-persisted `getPurchasedGameList` and `storeRetrieveWishlist` queries. Like the
+The purchased library, the wishlist, and the backlog's star ratings use the
+authenticated web GraphQL API's persisted `getPurchasedGameList`,
+`storeRetrieveWishlist`, and `wcaProductStarRatingRetrive` queries. Like the
 other undocumented endpoints, their query hashes and response shapes may
 change; a retired hash and other GraphQL failures are returned as tool errors.
 
