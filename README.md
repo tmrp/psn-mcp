@@ -34,6 +34,7 @@ PlayStation mobile app does and talks directly to Sony's mobile and web APIs.
 - 🟢 **Live presence** — see which friends are online, on which platform, and what they're playing, in one call
 - 🏆 **Trophies** — levels, tiers, per-game progress, and what's left to earn in a game with names and global rarity, in one call
 - 📅 **Recent trophies** — what a player earned lately across all their games, newest first, in one call
+- 🥇 **Closest platinums** — which platinums you are nearest to across all your games, and how rare what's left is, in one call
 - 🤝 **Trophy comparison** — which trophies each of two players has in a game that the other lacks
 - ⏱️ **Play history** — PS4/PS5 games with play counts and total durations
 - 🔎 **Game lookup** — find a game by name and get its ids, play time, and trophy progress, in one call
@@ -105,32 +106,33 @@ tools start failing with an auth error, run the login flow again.
 
 ## 🧰 Tools
 
-| Tool                       | Description                                                        |
-| -------------------------- | ------------------------------------------------------------------ |
-| `psn_auth_status`          | Whether PSN credentials are configured or login is in progress     |
-| `psn_begin_login`          | Open the browser-based PSN login helper                            |
-| `psn_complete_login`       | Capture and save the NPSSO token from the login helper             |
-| `psn_cancel_login`         | Close the login helper without saving credentials                  |
-| `psn_get_profile`          | Profile for a user: online id, about-me, avatars, PS Plus status   |
-| `psn_search_players`       | Search PSN players by name; returns online ids and account ids     |
-| `psn_get_friends`          | A user's friends list, resolved to profiles                        |
-| `psn_get_presence`         | Online status, current platform, and the game being played         |
-| `psn_get_friends_presence` | Which friends are online, on which platform, and what they play    |
-| `psn_find_game`            | Find a user's game by name: ids, play time, and trophy progress    |
-| `psn_get_trophy_summary`   | Trophy level, tier, and total trophy counts                        |
-| `psn_get_trophy_titles`    | Games with trophy progress, most recently played first             |
-| `psn_get_title_trophies`   | Full trophy list defined for a game (names, types, groups)         |
-| `psn_get_earned_trophies`  | Which trophies a user earned in a game, with timestamps and rarity |
-| `psn_get_trophy_progress`  | What a user has left to earn in a game, with names and rarity      |
-| `psn_get_recent_trophies`  | Trophies a user earned lately across all games, newest first       |
-| `psn_compare_trophies`     | Trophies each of two users has in a game that the other lacks      |
-| `psn_get_played_games`     | Played PS4/PS5 games with play counts and durations                |
-| `psn_get_purchased_games`  | Your digital PS4/PS5 library with artwork and entitlement metadata |
-| `psn_get_backlog`          | Games you own but have never played, newest or best rated first    |
-| `psn_get_wishlist`         | Your store wishlist with current prices and what is on sale        |
-| `psn_get_store_deals`      | Games on sale, with prices, discounts, and (optional) star ratings |
-| `psn_get_store_product`    | Store product details: price, discount, and community star rating  |
-| `psn_search_store`         | Search the store catalog by name, with current prices              |
+| Tool                        | Description                                                          |
+| --------------------------- | -------------------------------------------------------------------- |
+| `psn_auth_status`           | Whether PSN credentials are configured or login is in progress       |
+| `psn_begin_login`           | Open the browser-based PSN login helper                              |
+| `psn_complete_login`        | Capture and save the NPSSO token from the login helper               |
+| `psn_cancel_login`          | Close the login helper without saving credentials                    |
+| `psn_get_profile`           | Profile for a user: online id, about-me, avatars, PS Plus status     |
+| `psn_search_players`        | Search PSN players by name; returns online ids and account ids       |
+| `psn_get_friends`           | A user's friends list, resolved to profiles                          |
+| `psn_get_presence`          | Online status, current platform, and the game being played           |
+| `psn_get_friends_presence`  | Which friends are online, on which platform, and what they play      |
+| `psn_find_game`             | Find a user's game by name: ids, play time, and trophy progress      |
+| `psn_get_trophy_summary`    | Trophy level, tier, and total trophy counts                          |
+| `psn_get_trophy_titles`     | Games with trophy progress, most recently played first               |
+| `psn_get_title_trophies`    | Full trophy list defined for a game (names, types, groups)           |
+| `psn_get_earned_trophies`   | Which trophies a user earned in a game, with timestamps and rarity   |
+| `psn_get_trophy_progress`   | What a user has left to earn in a game, with names and rarity        |
+| `psn_get_recent_trophies`   | Trophies a user earned lately across all games, newest first         |
+| `psn_get_closest_platinums` | Platinums a user is closest to, with what is left and how rare it is |
+| `psn_compare_trophies`      | Trophies each of two users has in a game that the other lacks        |
+| `psn_get_played_games`      | Played PS4/PS5 games with play counts and durations                  |
+| `psn_get_purchased_games`   | Your digital PS4/PS5 library with artwork and entitlement metadata   |
+| `psn_get_backlog`           | Games you own but have never played, newest or best rated first      |
+| `psn_get_wishlist`          | Your store wishlist with current prices and what is on sale          |
+| `psn_get_store_deals`       | Games on sale, with prices, discounts, and (optional) star ratings   |
+| `psn_get_store_product`     | Store product details: price, discount, and community star rating    |
+| `psn_search_store`          | Search the store catalog by name, with current prices                |
 
 Every user-scoped tool accepts `"me"` (the authenticated account), a PSN online
 id (username), or a numeric account id — online ids are resolved automatically.
@@ -237,6 +239,25 @@ at most the 50 most recently active games are read; `gamesNotChecked` reports
 any left out, which a smaller `days` avoids, and `gamesUnavailable` any PSN
 would not report on.
 
+`psn_get_closest_platinums` answers "which platinum should I finish?" across
+all games. A platinum takes only the base game's trophies, while the `progress`
+PSN reports counts add-ons too, so a game at 60% can be two trophies away. For
+each game it returns `trophiesLeft` out of `trophiesRequired`, neither counting
+the platinum itself, along with the rarest trophy left and
+`platinumEarnedRate`, the share of players who earned the platinum. Games are
+listed fewest trophies left first; set `sortBy: "rarity"` to put the easiest
+first instead, judged by the rarest trophy left, which can favor a game you
+have barely started. Games you have earned no trophy in are left out.
+
+`unfinishedCount` covers every platinum in reach, while `limit` (10 by default,
+at most 50) caps the list and `truncated` says when it did. Games without
+add-ons can be ranked from the trophy list alone, so by default only those that
+make the list are read, plus every game with add-ons. Sorting by rarity reads
+all of them, which takes about 10 seconds for 200 games, the most read in one
+call. `gamesNotChecked` counts any left out that could have made the list, and
+`gamesUnavailable` any PSN would not report on. `psn_get_trophy_progress` with
+`trophyGroupId: "default"` lists everything left in one of the games.
+
 `psn_compare_trophies` sets two players side by side in one game. `user` is
 the authenticated account by default and `otherUser` the player to compare
 with; the game is identified as for `psn_get_trophy_progress`. It returns the
@@ -337,6 +358,11 @@ Calls `psn_get_presence` for the current game's title id, then
 
 Calls `psn_get_recent_trophies`, which lists them newest first with the game
 each is from, and counts them per game.
+
+> _"Which platinum am I closest to, and which one would be easiest?"_
+
+Calls `psn_get_closest_platinums`, which ranks unfinished games by trophies
+left, and again with `sortBy: "rarity"` for the easiest.
 
 > _"Which trophies does my friend have in Elden Ring that I don't?"_
 

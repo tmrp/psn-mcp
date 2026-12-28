@@ -31,6 +31,7 @@ const EXPECTED_TOOLS = [
   "psn_get_earned_trophies",
   "psn_get_trophy_progress",
   "psn_get_recent_trophies",
+  "psn_get_closest_platinums",
   "psn_compare_trophies",
   "psn_get_played_games",
   "psn_get_purchased_games",
@@ -853,6 +854,79 @@ test("recent-trophies tool looks at the authenticated account's last 7 days by d
       assert.equal(result.isError, true, JSON.stringify(invalid));
     }
     assert.equal(calls.length, 2, "invalid input must not call PSN");
+  } finally {
+    await tool.close();
+  }
+});
+
+test("closest-platinums tool lists the authenticated account's 10 nearest by default and validates inputs", async () => {
+  const accounts: string[] = [];
+  let reads = 0;
+  const psn = {
+    resolveAccountId: async (user: string) => user,
+    getAllTrophyTitles: async (accountId: string) => {
+      accounts.push(accountId);
+      return Array.from({ length: 12 }, (_, i) => ({
+        npServiceName: "trophy2",
+        npCommunicationId: `NPWR${i}`,
+        trophyTitleName: `Game ${i}`,
+        trophyTitlePlatform: "PS5",
+        hasTrophyGroups: false,
+        definedTrophies: { bronze: 20, silver: 0, gold: 0, platinum: 1 },
+        earnedTrophies: { bronze: i + 1, silver: 0, gold: 0, platinum: 0 },
+        progress: 5 * i,
+        lastUpdatedDateTime: "2026-12-01T10:00:00Z",
+      }));
+    },
+    getAllEarnedTrophies: async (_: string, npCommunicationId: string) => {
+      reads++;
+      const earned = Number(npCommunicationId.slice(4)) + 1;
+      return {
+        trophies: Array.from({ length: 21 }, (_, trophyId) => ({
+          trophyId,
+          trophyHidden: false,
+          trophyType: trophyId === 0 ? "platinum" : "bronze",
+          earned: trophyId > 0 && trophyId <= earned,
+          trophyEarnedRate: "20.0",
+        })),
+      };
+    },
+    getAllTitleTrophies: async () => ({ trophies: [] }),
+  } as unknown as PsnApi;
+  const tool = await serveTool(psn, "psn_get_closest_platinums");
+
+  try {
+    const { data } = await tool.call({});
+    assert.deepEqual(accounts, ["me"]);
+    assert.equal(data.sortBy, "remaining");
+    assert.equal(data.unfinishedCount, 12);
+    assert.equal(data.games.length, 10);
+    assert.equal(data.games[0].trophyTitleName, "Game 11");
+    assert.equal(data.games[0].trophiesLeft, 8);
+    assert.equal(data.truncated, true);
+    assert.equal(reads, 10);
+
+    const easiest = await tool.call({
+      user: "Some_Player",
+      sortBy: "rarity",
+      limit: 50,
+    });
+    assert.equal(easiest.isError, false);
+    assert.equal(accounts[1], "Some_Player");
+    assert.equal(easiest.data.games.length, 12);
+    assert.equal(easiest.data.truncated, false);
+
+    for (const invalid of [
+      { sortBy: "progress" },
+      { limit: 0 },
+      { limit: 51 },
+      { limit: 1.5 },
+      { user: 5 },
+    ]) {
+      const result = await tool.call(invalid);
+      assert.equal(result.isError, true, JSON.stringify(invalid));
+    }
+    assert.equal(accounts.length, 2, "invalid input must not call PSN");
   } finally {
     await tool.close();
   }
