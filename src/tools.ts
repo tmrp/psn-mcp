@@ -880,6 +880,99 @@ function playedGameSummary({ concept, ...game }: PlayedGame) {
   });
 }
 
+/** The seconds in a play time such as "PT86H44M15S"; 0 for a missing one. */
+function playSeconds({ playDuration }: PlayedGame): number {
+  const [, days, hours, minutes, seconds] =
+    /^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:([\d.]+)S)?)?$/.exec(
+      playDuration ?? "",
+    ) ?? [];
+  const number = (part: string | undefined) => Number(part ?? 0);
+  return (
+    ((number(days) * 24 + number(hours)) * 60 + number(minutes)) * 60 +
+    number(seconds)
+  );
+}
+
+/** A play time the way PSN writes one: no days, and no parts that are zero. */
+function toPlayDuration(totalSeconds: number): string {
+  const total = Math.round(totalSeconds);
+  const parts = [
+    [Math.floor(total / 3600), "H"],
+    [Math.floor(total / 60) % 60, "M"],
+    [total % 60, "S"],
+  ] as const;
+  const written = parts.filter(([n]) => n > 0).map(([n, unit]) => n + unit);
+  return `PT${written.join("") || "0S"}`;
+}
+
+/**
+ * One game from its versions in a play history, the longest played first. With
+ * several, that one stands for the game, and the play times are for all.
+ */
+function combinedGameSummary(versions: readonly PlayedGame[]) {
+  const longest = playedGameSummary(versions[0]);
+  if (versions.length === 1) return longest;
+
+  const reported = <T>(values: Array<T | undefined>) =>
+    values.filter((value) => value !== undefined);
+  const counts = reported(versions.map((v) => v.playCount));
+  // PSN writes every date in one format, in UTC, so they sort as text.
+  const first = reported(versions.map((v) => v.firstPlayedDateTime)).sort();
+  const last = reported(versions.map((v) => v.lastPlayedDateTime)).sort();
+  return withoutUndefined({
+    ...longest,
+    playCount: counts.length ? counts.reduce((a, b) => a + b) : undefined,
+    playDuration: versions.some((v) => v.playDuration)
+      ? toPlayDuration(versions.reduce((sum, v) => sum + playSeconds(v), 0))
+      : undefined,
+    firstPlayedDateTime: first[0],
+    lastPlayedDateTime: last.at(-1),
+    versions: versions.map((v) =>
+      withoutUndefined({
+        titleId: v.titleId,
+        category: v.category,
+        playCount: v.playCount,
+        playDuration: v.playDuration,
+      }),
+    ),
+  });
+}
+
+/**
+ * The games a user has played the longest. PSN lists a play history only by
+ * when each game was last played, so this reads all of it.
+ *
+ * PSN times a game's versions separately, such as its PS4 and PS5 releases.
+ * They are added up, or a game played on both would rank too low.
+ */
+export async function getMostPlayedGames(
+  psn: Pick<PsnApi, "resolveAccountId" | "getAllPlayedGames">,
+  user: string,
+  { limit, offset }: { limit: number; offset: number },
+) {
+  const entries = await psn.getAllPlayedGames(await psn.resolveAccountId(user));
+  const games = new Map<number | string, PlayedGame[]>();
+  for (const entry of entries) {
+    const key = entry.concept?.id ?? entry.titleId;
+    games.set(key, [...(games.get(key) ?? []), entry]);
+  }
+  const ranked = [...games.values()]
+    .map((versions) => ({
+      versions: versions.sort((a, b) => playSeconds(b) - playSeconds(a)),
+      seconds: versions.reduce((sum, v) => sum + playSeconds(v), 0),
+    }))
+    .sort((a, b) => b.seconds - a.seconds);
+
+  const end = offset + limit;
+  return {
+    titles: ranked
+      .slice(offset, end)
+      .map(({ versions }) => combinedGameSummary(versions)),
+    ...(end < ranked.length ? { nextOffset: end } : {}),
+    totalItemCount: ranked.length,
+  };
+}
+
 /** The ids the trophy tools take for a trophy set, with the user's progress. */
 function trophySetSummary(set: TrophyTitle | GameTrophyTitle) {
   return withoutUndefined({
@@ -2044,9 +2137,20 @@ export function registerTools(
       description:
         "List the PS4/PS5 games a user has played, most recently played first, " +
         "with play counts, first/last played dates, total play duration, and " +
-        "genres. Subject to the user's privacy settings.",
+        "genres. For the most-played games, set sortBy to playTime: it ranks " +
+        "the whole play history, while the default order would rank only the " +
+        "games on one page. Subject to the user's privacy settings.",
       inputSchema: z.object({
         user: userParam.default("me"),
+        sortBy: z
+          .enum(["recent", "playTime"])
+          .default("recent")
+          .describe(
+            "recent: most recently played first, each version of a game on its " +
+              "own. playTime: longest played first, with the play time of a " +
+              "game's versions (such as PS4 and PS5) added up and each one " +
+              "listed under versions.",
+          ),
         limit: z
           .number()
           .int()
@@ -2062,7 +2166,10 @@ export function registerTools(
           .describe("Pagination offset."),
       }),
     },
-    handle(async ({ user, limit, offset }) => {
+    handle(async ({ user, sortBy, limit, offset }) => {
+      if (sortBy === "playTime") {
+        return getMostPlayedGames(psn, user, { limit, offset });
+      }
       const page = await psn.getPlayedGames(
         await psn.resolveAccountId(user),
         limit,

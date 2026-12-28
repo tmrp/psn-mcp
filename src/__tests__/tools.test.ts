@@ -6,6 +6,7 @@ import {
   getBacklog,
   getClosestPlatinums,
   getFriendsPresence,
+  getMostPlayedGames,
   getRecentTrophies,
   getTrophyProgress,
   getWishlist,
@@ -1529,6 +1530,180 @@ test("getRecentTrophies fails on an error that would fail every game", async () 
       (error) => error === failure,
     );
   }
+});
+
+// ---- Most-played games ----------------------------------------------------
+
+function mostPlayedStub(games: PlayedGame[]) {
+  const accounts: string[] = [];
+  const psn = {
+    resolveAccountId: async () => "42",
+    getAllPlayedGames: async (accountId: string) => {
+      accounts.push(accountId);
+      return games;
+    },
+  } as unknown as Parameters<typeof getMostPlayedGames>[0];
+  return { psn, accounts };
+}
+
+function playedFor(
+  titleId: string,
+  playDuration: string | undefined,
+  rest: Partial<PlayedGame> = {},
+): PlayedGame {
+  return {
+    titleId,
+    name: `Game ${titleId}`,
+    category: "ps5_native_game",
+    ...(playDuration ? { playDuration } : {}),
+    ...rest,
+  };
+}
+
+const titleIds = ({ titles }: Awaited<ReturnType<typeof getMostPlayedGames>>) =>
+  titles.map((title) => title.titleId);
+
+test("getMostPlayedGames ranks a whole play history by play time, in every form PSN writes it", async () => {
+  const { psn, accounts } = mostPlayedStub([
+    playedFor("SECONDS", "PT59S"),
+    playedFor("MINUTES", "PT59M59S"),
+    playedFor("HOURS_ONLY", "PT100H"),
+    playedFor("UNKNOWN", undefined),
+    playedFor("HOURS", "PT9H59M59S"),
+    playedFor("DAYS", "P5DT1S"),
+    playedFor("HOURS_SECONDS", "PT10H5S"),
+  ]);
+
+  const result = await getMostPlayedGames(psn, "Some_Player", {
+    limit: 50,
+    offset: 0,
+  });
+
+  assert.deepEqual(accounts, ["42"]);
+  assert.deepEqual(titleIds(result), [
+    "DAYS",
+    "HOURS_ONLY",
+    "HOURS_SECONDS",
+    "HOURS",
+    "MINUTES",
+    "SECONDS",
+    "UNKNOWN",
+  ]);
+  assert.equal("playDuration" in result.titles[6], false);
+});
+
+test("getMostPlayedGames adds up the versions of a game and lists them", async () => {
+  const concept = { id: 7, titleIds: ["PS5", "PS4"], genres: ["ACTION"] };
+  const { psn } = mostPlayedStub([
+    playedFor("PS5", "PT20H50M", {
+      name: "Example",
+      concept,
+      service: "ps_plus",
+      playCount: 4,
+      firstPlayedDateTime: "2026-01-01T00:00:00.000000Z",
+      lastPlayedDateTime: "2026-06-01T00:00:00.000000Z",
+    }),
+    playedFor("OTHER", "PT45H", { concept: { id: 8 } }),
+    playedFor("PS4", "PT30H15M30S", {
+      name: "Example",
+      concept,
+      category: "ps4_game",
+      playCount: 10,
+      firstPlayedDateTime: "2020-01-01T00:00:00.000000Z",
+      lastPlayedDateTime: "2021-01-01T00:00:00.000000Z",
+    }),
+  ]);
+
+  const result = await getMostPlayedGames(psn, "me", { limit: 10, offset: 0 });
+
+  assert.deepEqual(result, {
+    titles: [
+      {
+        // The version played the longest stands for the game.
+        titleId: "PS4",
+        name: "Example",
+        category: "ps4_game",
+        conceptId: 7,
+        genres: ["ACTION"],
+        playCount: 14,
+        playDuration: "PT51H5M30S",
+        firstPlayedDateTime: "2020-01-01T00:00:00.000000Z",
+        lastPlayedDateTime: "2026-06-01T00:00:00.000000Z",
+        versions: [
+          {
+            titleId: "PS4",
+            category: "ps4_game",
+            playCount: 10,
+            playDuration: "PT30H15M30S",
+          },
+          {
+            titleId: "PS5",
+            category: "ps5_native_game",
+            playCount: 4,
+            playDuration: "PT20H50M",
+          },
+        ],
+      },
+      {
+        titleId: "OTHER",
+        name: "Game OTHER",
+        category: "ps5_native_game",
+        conceptId: 8,
+        playDuration: "PT45H",
+      },
+    ],
+    totalItemCount: 2,
+  });
+});
+
+test("getMostPlayedGames keeps games without a concept apart, and says nothing of times it does not know", async () => {
+  const concept = { id: 7 };
+  const { psn } = mostPlayedStub([
+    playedFor("A", "PT1H", { name: "Same" }),
+    playedFor("B", "PT2H", { name: "Same" }),
+    playedFor("C", undefined, { concept }),
+    playedFor("D", undefined, { concept }),
+  ]);
+
+  const { titles } = await getMostPlayedGames(psn, "me", {
+    limit: 10,
+    offset: 0,
+  });
+
+  assert.deepEqual(
+    titles.map(({ titleId, playDuration }) => [titleId, playDuration]),
+    [
+      ["B", "PT2H"],
+      ["A", "PT1H"],
+      ["C", undefined],
+    ],
+  );
+  for (const field of ["playDuration", "playCount", "lastPlayedDateTime"]) {
+    assert.equal(field in titles[2], false, field);
+  }
+});
+
+test("getMostPlayedGames pages through the ranking", async () => {
+  const { psn } = mostPlayedStub(
+    ["1", "2", "3", "4", "5"].map((hours) =>
+      playedFor(`G${hours}`, `PT${hours}H`),
+    ),
+  );
+  const page = (offset: number) =>
+    getMostPlayedGames(psn, "me", { limit: 2, offset });
+
+  const [first, second, last, beyond] = await Promise.all(
+    [0, 2, 4, 6].map(page),
+  );
+  assert.deepEqual(titleIds(first), ["G5", "G4"]);
+  assert.equal(first.nextOffset, 2);
+  assert.equal(first.totalItemCount, 5);
+  assert.deepEqual(titleIds(second), ["G3", "G2"]);
+  assert.equal(second.nextOffset, 4);
+  assert.deepEqual(titleIds(last), ["G1"]);
+  assert.equal("nextOffset" in last, false);
+  assert.deepEqual(titleIds(beyond), []);
+  assert.equal("nextOffset" in beyond, false);
 });
 
 // ---- Closest platinums ----------------------------------------------------
