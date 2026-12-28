@@ -54,3 +54,21 @@ test("mapWithConcurrency rejects a limit below 1", async () => {
     /at least 1/,
   );
 });
+
+test("mapWithConcurrency starts nothing more once an item has failed", async () => {
+  const items = Array.from({ length: 50 }, (_, i) => i);
+  const started: number[] = [];
+  await assert.rejects(
+    mapWithConcurrency(items, 4, async (n) => {
+      started.push(n);
+      await delay(5);
+      if (n === 5) throw new Error("item failed");
+    }),
+    /item failed/,
+  );
+  const startedAtFailure = started.length;
+  // Long enough for the other workers to have gone through the whole list.
+  await delay(150);
+  assert.equal(started.length, startedAtFailure);
+  assert.ok(startedAtFailure < 12, `${startedAtFailure} items were started`);
+});

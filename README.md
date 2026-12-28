@@ -438,6 +438,7 @@ src/
   psn/
     auth.ts       NPSSO -> OAuth code -> access token exchange, auto-refresh
     http.ts       Authenticated JSON client for Sony's mobile and web APIs
+    timeout.ts    Time limit for requests to Sony
     api.ts        Typed endpoint wrappers (profiles, trophies, game libraries, wishlist)
     store.ts      Public store catalog: deals, search, prices, star ratings
     types.ts      PSN API response types
@@ -461,6 +462,11 @@ Authentication is lazy: the server starts and lists tools without credentials;
 the token exchange happens on the first tool call. Access tokens are refreshed
 ahead of expiry, falling back to a full NPSSO re-exchange if the refresh token
 has expired.
+
+A request to PSN gets 30 seconds to answer. One that fails on a server error or
+a dropped connection is tried up to twice more, so a single hiccup does not fail
+a tool that makes many requests. Throttling (HTTP 429) is reported right away,
+and once a tool call has failed it starts no more requests.
 
 ## ⚠️ Disclaimer
 
