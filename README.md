@@ -127,7 +127,7 @@ tools start failing with an auth error, run the login flow again.
 | `psn_get_recent_trophies`   | Trophies a user earned lately across all games, newest first         |
 | `psn_get_closest_platinums` | Platinums a user is closest to, with what is left and how rare it is |
 | `psn_compare_trophies`      | Trophies each of two users has in a game that the other lacks        |
-| `psn_get_played_games`      | Played PS4/PS5 games with play counts and durations                  |
+| `psn_get_played_games`      | Played PS4/PS5 games with play time, latest or most played first     |
 | `psn_get_purchased_games`   | Your digital PS4/PS5 library with artwork and entitlement metadata   |
 | `psn_get_backlog`           | Games you own but have never played, newest or best rated first      |
 | `psn_get_wishlist`          | Your store wishlist with current prices and what is on sale          |
@@ -215,6 +215,13 @@ dates, `genres`, one image, and a `conceptId`, which a game's PS4 and PS5
 versions share. The rest of the store artwork and the game's name in other
 languages, which PSN sends with every entry, are left out to keep the list
 small; `localizedName` is there only when it differs from `name`.
+
+Set `sortBy: "playTime"` for the games played the longest. PSN lists a play
+history by when each game was last played, so this reads all of it, and `limit`
+and `offset` then page through the ranking. PSN also times each version of a
+game separately, such as its PS4 and PS5 releases. Here they count as one game:
+its play time and play count are the totals, and `versions` lists each one's
+share.
 
 For PS5 titles pass `npServiceName: "trophy2"`; for PS4 and earlier use
 `"trophy"`. `psn_find_game` and `psn_get_trophy_titles` report the right value
@@ -379,9 +386,9 @@ friend as `otherUser`; `earnedOnlyByOtherUser` is the answer.
 
 #### ⏱️ Play history
 
-> _"How many hours have I put into my ten most-played PS5 games?"_
+> _"How many hours have I put into my ten most-played games?"_
 
-Calls `psn_get_played_games` and ranks by total play duration.
+Calls `psn_get_played_games` with `sortBy: "playTime"` and `limit: 10`.
 
 > _"How long have I played Elden Ring, and how far am I through its trophies?"_
 

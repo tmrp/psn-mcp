@@ -888,6 +888,49 @@ test("played-games tool leaves out the bulk PSN sends with each game", async () 
   }
 });
 
+test("played-games tool ranks by play time only when asked", async () => {
+  const calls: string[] = [];
+  const titles = ["PT1H", "PT3H", "PT2H"].map((playDuration, i) => ({
+    titleId: `T${i}`,
+    name: `Game ${i}`,
+    category: "ps5_native_game",
+    playDuration,
+  }));
+  const psn = {
+    resolveAccountId: async (user: string) => user,
+    getPlayedGames: async (user: string) => {
+      calls.push(`page for ${user}`);
+      return { titles, totalItemCount: 3 };
+    },
+    getAllPlayedGames: async (user: string) => {
+      calls.push(`all for ${user}`);
+      return titles;
+    },
+  } as unknown as PsnApi;
+  const tool = await serveTool(psn, "psn_get_played_games");
+  const names = (data: { titles: Array<{ name: string }> }) =>
+    data.titles.map(({ name }) => name);
+
+  try {
+    assert.deepEqual(names((await tool.call({})).data), [
+      "Game 0",
+      "Game 1",
+      "Game 2",
+    ]);
+    const { data } = await tool.call({
+      user: "Some_Player",
+      sortBy: "playTime",
+      limit: 2,
+    });
+    assert.deepEqual(names(data), ["Game 1", "Game 2"]);
+    assert.equal(data.nextOffset, 2);
+    assert.equal((await tool.call({ sortBy: "name" })).isError, true);
+    assert.deepEqual(calls, ["page for me", "all for Some_Player"]);
+  } finally {
+    await tool.close();
+  }
+});
+
 test("trophy-titles tool leaves out icon urls and keeps the rest", async () => {
   const title = {
     npServiceName: "trophy2",
