@@ -1,5 +1,21 @@
 # psn-mcp
 
+## 0.14.0
+
+### Minor Changes
+
+- [#119](https://github.com/tmrp/psn-mcp/pull/119) [`fea8bca`](https://github.com/tmrp/psn-mcp/commit/fea8bca57b42591e5cc3b2f70fdcf3e1bd3a3202) Thanks [@tmrp](https://github.com/tmrp)! - Return tool results as JSON without indentation, which makes them 20 to 40 percent smaller with the same content.
+
+- [#124](https://github.com/tmrp/psn-mcp/pull/124) [`e34255f`](https://github.com/tmrp/psn-mcp/commit/e34255f10c518588e42d28dc5a752aa14d6fb00b) Thanks [@tmrp](https://github.com/tmrp)! - Let psn_get_played_games rank games by play time. With sortBy set to playTime it reads the whole play history and lists the longest played games first, adding up the versions of a game that PSN times separately, such as its PS4 and PS5 releases. Until now only the games on one page could be compared, so a favorite last played long ago was easily missed.
+
+- [#119](https://github.com/tmrp/psn-mcp/pull/119) [`fea8bca`](https://github.com/tmrp/psn-mcp/commit/fea8bca57b42591e5cc3b2f70fdcf3e1bd3a3202) Thanks [@tmrp](https://github.com/tmrp)! - Make psn_get_played_games and psn_get_trophy_titles return far less data. A page of 50 played games was around 390,000 characters, most of it store artwork that PSN sends twice and the game's name in every language. Each played game now has its ids, name, platform category, genres, one image, and play time, and its concept is reduced to conceptId. The trophy list no longer includes trophyTitleIconUrl and platinumTrophyIconUrl.
+
+### Patch Changes
+
+- [#123](https://github.com/tmrp/psn-mcp/pull/123) [`d1faafe`](https://github.com/tmrp/psn-mcp/commit/d1faafe219f844aebaa7fcaae7a103821311e184) Thanks [@tmrp](https://github.com/tmrp)! - Close the login browser and delete its temporary profile when the server stops in the middle of a login. Quitting the MCP client after psn_begin_login used to leave the browser open, possibly signed in to PlayStation, and its profile on disk.
+
+- [#121](https://github.com/tmrp/psn-mcp/pull/121) [`15afabf`](https://github.com/tmrp/psn-mcp/commit/15afabfaa1e20319842150a998f6336e7c9f424e) Thanks [@tmrp](https://github.com/tmrp)! - Handle failed PSN requests better. A request that fails on a server error or a dropped connection is now tried up to twice more, so one hiccup no longer fails a tool that makes many requests, such as psn_get_closest_platinums. Account requests and the sign-in give up after 30 seconds without an answer, where they used to wait indefinitely. A tool call that has failed no longer keeps sending its remaining requests.
+
 ## 0.13.0
 
 ### Minor Changes
