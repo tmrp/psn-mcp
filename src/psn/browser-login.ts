@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, rmSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,11 +7,15 @@ import { createServer } from "node:net";
 
 const LOGIN_URL = "https://www.playstation.com/";
 const CDP_TIMEOUT_MS = 5_000;
+/** The signals that ask a server to stop, whose default is to end it at once. */
+const STOP_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
 
 interface BrowserLoginSession {
   browser: ChildProcess;
   port: number;
   userDataDir: string;
+  /** Removes the handlers that close the browser when the server stops. */
+  stopWatchingExit: () => void;
 }
 
 type CdpListener = (event: { data?: unknown; error?: unknown }) => void;
@@ -81,7 +85,12 @@ export async function beginBrowserLogin(): Promise<BeginBrowserLoginResult> {
   );
   browser.unref();
 
-  activeSession = { browser, port, userDataDir };
+  activeSession = {
+    browser,
+    port,
+    userDataDir,
+    stopWatchingExit: closeOnExit(browser, userDataDir),
+  };
   try {
     await waitForDebugger(port);
   } catch (error) {
@@ -372,19 +381,58 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+/** Chrome can still write profile files briefly after receiving a signal. */
+const PROFILE_REMOVAL = {
+  recursive: true,
+  force: true,
+  maxRetries: 5,
+  retryDelay: 100,
+} as const;
+
 async function cleanupActiveSession(): Promise<void> {
   const session = activeSession;
   activeSession = null;
   if (!session) return;
 
   session.browser.kill();
-  // Chrome can still write profile files briefly after receiving the signal.
-  await rm(session.userDataDir, {
-    recursive: true,
-    force: true,
-    maxRetries: 5,
-    retryDelay: 100,
-  });
+  try {
+    await rm(session.userDataDir, PROFILE_REMOVAL);
+  } finally {
+    // Until here, a server that stops halfway through still finishes the job.
+    session.stopWatchingExit();
+  }
+}
+
+/**
+ * Closes the browser and deletes its profile if the server stops during a
+ * login. The browser runs apart from the server, so it would otherwise stay
+ * open, possibly signed in, with nothing left to close it.
+ *
+ * Returns a function that undoes this once the login is over.
+ */
+function closeOnExit(browser: ChildProcess, userDataDir: string): () => void {
+  // Nothing asynchronous runs any more once the process is exiting.
+  const close = () => {
+    stopWatching();
+    // Not a request to quit, after which it would go on using the profile.
+    browser.kill("SIGKILL");
+    rmSync(userDataDir, PROFILE_REMOVAL);
+  };
+  const onSignal = (signal: NodeJS.Signals) => {
+    try {
+      close();
+    } finally {
+      // With the handler gone, this ends the process the way it would have.
+      process.kill(process.pid, signal);
+    }
+  };
+  const stopWatching = () => {
+    process.off("exit", close);
+    for (const signal of STOP_SIGNALS) process.off(signal, onSignal);
+  };
+  process.once("exit", close);
+  for (const signal of STOP_SIGNALS) process.once(signal, onSignal);
+  return stopWatching;
 }
 
 function delay(ms: number): Promise<void> {

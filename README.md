@@ -83,7 +83,8 @@ The MCP server can automate NPSSO capture through an isolated browser profile:
 `psn_complete_login` reads the PlayStation `npsso` browser cookie, verifies it,
 and stores it in `~/.config/psn-mcp/credentials.json` with owner-only file
 permissions. Future server starts use the stored token automatically. Set
-`PSN_NPSSO_FILE` to choose a different credential file.
+`PSN_NPSSO_FILE` to choose a different credential file. If the server stops
+before the login is complete, it closes the browser and deletes its profile.
 
 <details>
 <summary><strong>Manual NPSSO setup</strong> (if browser automation is unavailable)</summary>

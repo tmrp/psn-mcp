@@ -53,8 +53,8 @@ Releases are published from GitHub Actions with npm provenance, which
 - **While you sign in:** the login browser can be controlled through a debugging
   port that only your own computer can reach, but that any program on it can use.
   `psn_complete_login` and `psn_cancel_login` close the browser and delete its
-  temporary profile. If the server stops before either is called, close the
-  window yourself.
+  temporary profile, and so does the server if it stops first. Only a server
+  that is killed outright cannot, so then close the window yourself.
 
 If your token may have leaked, change your PlayStation password, choose **Sign
 Out on All Devices** in your
