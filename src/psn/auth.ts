@@ -10,6 +10,8 @@
  * official PlayStation Android app and are required for the token exchange.
  */
 
+import { REQUEST_TIMEOUT_MS, withTimeout } from "./timeout.js";
+
 const AUTH_BASE = "https://ca.account.sony.com/api/authz/v3/oauth";
 const CLIENT_ID = "09515159-7237-4370-9b40-3806e67c0891";
 const CLIENT_SECRET = "ucPjka5tntB2KqsP";
@@ -63,6 +65,18 @@ export function accountIdFromAccessToken(
   }
 }
 
+/**
+ * Runs one step of the sign-in under a time limit. Unlike the API's requests
+ * it is not repeated on failure: an authorization code works only once.
+ */
+function signInStep<T>(run: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  return withTimeout(
+    "Sony's sign-in service did not answer",
+    REQUEST_TIMEOUT_MS,
+    run,
+  );
+}
+
 /** Exchange an NPSSO token for an OAuth authorization code. */
 async function exchangeNpssoForCode(npsso: string): Promise<string> {
   const params = new URLSearchParams({
@@ -73,11 +87,14 @@ async function exchangeNpssoForCode(npsso: string): Promise<string> {
     scope: SCOPE,
   });
 
-  const res = await fetch(`${AUTH_BASE}/authorize?${params}`, {
-    method: "GET",
-    headers: { Cookie: `npsso=${npsso}` },
-    redirect: "manual",
-  });
+  const res = await signInStep((signal) =>
+    fetch(`${AUTH_BASE}/authorize?${params}`, {
+      method: "GET",
+      headers: { Cookie: `npsso=${npsso}` },
+      redirect: "manual",
+      signal,
+    }),
+  );
 
   // Read the redirect's parameters rather than searching the URL for "code=":
   // a rejected token redirects to Sony's sign-in page with `error_code=...`.
@@ -99,23 +116,26 @@ async function exchangeNpssoForCode(npsso: string): Promise<string> {
 }
 
 async function requestToken(body: URLSearchParams): Promise<TokenSet> {
-  const res = await fetch(`${AUTH_BASE}/token`, {
-    method: "POST",
-    headers: {
-      Authorization: `Basic ${Buffer.from(`${CLIENT_ID}:${CLIENT_SECRET}`).toString("base64")}`,
-      "Content-Type": "application/x-www-form-urlencoded",
-    },
-    body,
+  const data = await signInStep(async (signal) => {
+    const res = await fetch(`${AUTH_BASE}/token`, {
+      method: "POST",
+      headers: {
+        Authorization: `Basic ${Buffer.from(`${CLIENT_ID}:${CLIENT_SECRET}`).toString("base64")}`,
+        "Content-Type": "application/x-www-form-urlencoded",
+      },
+      body,
+      signal,
+    });
+
+    if (!res.ok) {
+      const text = await res.text().catch(() => "");
+      throw new PsnAuthError(
+        `Token request failed with HTTP ${res.status}: ${text}`,
+      );
+    }
+    return (await res.json()) as TokenResponse;
   });
 
-  if (!res.ok) {
-    const text = await res.text().catch(() => "");
-    throw new PsnAuthError(
-      `Token request failed with HTTP ${res.status}: ${text}`,
-    );
-  }
-
-  const data = (await res.json()) as TokenResponse;
   const now = Date.now();
   return {
     accessToken: data.access_token,

@@ -11,9 +11,10 @@ afterEach(() => {
 });
 
 const api = new PsnApi(
-  new PsnHttpClient({
-    getAccessToken: async () => "test-token",
-  } as TokenManager),
+  new PsnHttpClient(
+    { getAccessToken: async () => "test-token" } as TokenManager,
+    { retryDelaysMs: [0, 0] },
+  ),
 );
 
 function game(id: number, membership: string | null = "NONE"): PurchasedGame {

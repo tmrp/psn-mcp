@@ -187,3 +187,24 @@ test("accountIdFromAccessToken returns nothing for a token without a usable acco
     assert.equal(accountIdFromAccessToken(token), undefined, token);
   }
 });
+
+test("authenticateWithNpsso says so when Sony's sign-in service does not answer", async () => {
+  const redirect = () =>
+    new Response(null, {
+      status: 302,
+      headers: {
+        location: "com.scee.psxandroid.scecompcall://redirect?code=v3.code",
+      },
+    });
+  // Neither step of the exchange may wait forever.
+  for (const silentStep of ["/authorize", "/token"]) {
+    globalThis.fetch = async (input, init) => {
+      assert.ok(init?.signal, `${String(input)} has no time limit`);
+      if (!String(input).includes(silentStep)) return redirect();
+      throw new DOMException("Timed out", "TimeoutError");
+    };
+    await assert.rejects(authenticateWithNpsso("npsso-token"), {
+      message: "Sony's sign-in service did not answer within 30 seconds.",
+    });
+  }
+});

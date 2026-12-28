@@ -1,4 +1,6 @@
+import { setTimeout as sleep } from "node:timers/promises";
 import { accountIdFromAccessToken, type TokenManager } from "./auth.js";
+import { REQUEST_TIMEOUT_MS, withTimeout } from "./timeout.js";
 
 const API_BASES = {
   mobile: "https://m.np.playstation.com/api",
@@ -28,9 +30,46 @@ export interface RequestOptions {
   headers?: Record<string, string>;
 }
 
-/** Authenticated JSON client for Sony's mobile and web APIs. */
+export interface PsnHttpClientOptions {
+  /** How long to wait for one answer. */
+  timeoutMs?: number;
+  /** How long to wait before each new attempt; its length is how many. */
+  retryDelaysMs?: readonly number[];
+}
+
+/**
+ * Whether the same request may well succeed a moment later: PSN had a server
+ * error, or the connection dropped, which fetch reports as a TypeError.
+ *
+ * Throttling (HTTP 429) is not one of these, since asking again adds to it.
+ * Nor is running out of time, since the caller has waited long enough.
+ */
+function isTransient(error: unknown): boolean {
+  return (
+    (error instanceof PsnApiError && error.status >= 500) ||
+    error instanceof TypeError
+  );
+}
+
+/**
+ * Authenticated JSON client for Sony's mobile and web APIs. It tries a request
+ * again after a transient failure, which is safe because every request made
+ * through it only reads, the POST ones included.
+ */
 export class PsnHttpClient {
-  constructor(private readonly tokens: TokenManager) {}
+  private readonly timeoutMs: number;
+  private readonly retryDelaysMs: readonly number[];
+
+  constructor(
+    private readonly tokens: TokenManager,
+    {
+      timeoutMs = REQUEST_TIMEOUT_MS,
+      retryDelaysMs = [300, 1_000],
+    }: PsnHttpClientOptions = {},
+  ) {
+    this.timeoutMs = timeoutMs;
+    this.retryDelaysMs = retryDelaysMs;
+  }
 
   /**
    * The authenticated account's numeric id, read from the access token, or
@@ -48,7 +87,7 @@ export class PsnHttpClient {
       if (value !== undefined) url.searchParams.set(key, String(value));
     }
 
-    const res = await fetch(url, {
+    const init: RequestInit = {
       method: options.method ?? "GET",
       headers: {
         Authorization: `Bearer ${accessToken}`,
@@ -60,7 +99,34 @@ export class PsnHttpClient {
       },
       body:
         options.body !== undefined ? JSON.stringify(options.body) : undefined,
-    });
+    };
+
+    let text: string;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        text = await withTimeout(
+          `PSN did not answer the request to ${path}`,
+          this.timeoutMs,
+          (signal) => this.send(path, url, { ...init, signal }),
+        );
+        break;
+      } catch (error) {
+        const delay = this.retryDelaysMs[attempt];
+        if (delay === undefined || !isTransient(error)) throw error;
+        await sleep(delay);
+      }
+    }
+    // A few endpoints return 204 / empty bodies.
+    return (text ? JSON.parse(text) : {}) as T;
+  }
+
+  /** Makes one attempt at a request and returns the body of a good answer. */
+  private async send(
+    path: string,
+    url: URL,
+    init: RequestInit,
+  ): Promise<string> {
+    const res = await fetch(url, init);
 
     if (!res.ok) {
       let body: unknown;
@@ -100,8 +166,6 @@ export class PsnHttpClient {
       throw new PsnApiError(message, res.status, body);
     }
 
-    // A few endpoints return 204 / empty bodies.
-    const text = await res.text();
-    return (text ? JSON.parse(text) : {}) as T;
+    return res.text();
   }
 }
