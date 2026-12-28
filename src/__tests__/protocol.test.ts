@@ -802,6 +802,156 @@ test("find-game tool searches the purchased library only when asked", async () =
   }
 });
 
+test("played-games tool leaves out the bulk PSN sends with each game", async () => {
+  const calls: unknown[][] = [];
+  const media = {
+    audios: [],
+    videos: [],
+    images: [{ url: "https://example.test/art.png", type: "MASTER" }],
+  };
+  const game = {
+    titleId: "PPSA00001_00",
+    name: "Example Game",
+    localizedName: "Example Game",
+    imageUrl: "https://example.test/icon.png",
+    localizedImageUrl: "https://example.test/icon.png",
+    category: "ps5_native_game",
+    service: "ps_plus",
+    sortableName: "example game",
+    playCount: 3,
+    concept: {
+      id: 10000001,
+      titleIds: ["PPSA00001_00", "CUSA00001_00"],
+      name: "Example Game",
+      media,
+      genres: ["ACTION", "ADVENTURE"],
+      localizedName: {
+        defaultLanguage: "en-US",
+        metadata: { "en-US": "Example Game", "de-DE": "Beispielspiel" },
+      },
+      country: "US",
+      language: "en",
+    },
+    media,
+    firstPlayedDateTime: "2026-01-02T10:00:00.000000Z",
+    lastPlayedDateTime: "2026-02-03T20:00:00.000000Z",
+    playDuration: "PT12H30M",
+  };
+  const psn = {
+    resolveAccountId: async (user: string) => user,
+    getPlayedGames: async (...args: unknown[]) => {
+      calls.push(args);
+      return {
+        titles: [
+          game,
+          { ...game, localizedName: "Beispielspiel" },
+          // PSN leaves out what it does not know.
+          { titleId: "CUSA00002_00", name: "Bare", category: "unknown" },
+        ],
+        nextOffset: 3,
+        previousOffset: 0,
+        totalItemCount: 9,
+      };
+    },
+  } as unknown as PsnApi;
+  const tool = await serveTool(psn, "psn_get_played_games");
+
+  try {
+    const { data } = await tool.call({});
+    assert.deepEqual(calls, [["me", 50, 0]]);
+    const summary = {
+      titleId: "PPSA00001_00",
+      name: "Example Game",
+      category: "ps5_native_game",
+      service: "ps_plus",
+      conceptId: 10000001,
+      genres: ["ACTION", "ADVENTURE"],
+      imageUrl: "https://example.test/icon.png",
+      playCount: 3,
+      playDuration: "PT12H30M",
+      firstPlayedDateTime: "2026-01-02T10:00:00.000000Z",
+      lastPlayedDateTime: "2026-02-03T20:00:00.000000Z",
+    };
+    assert.deepEqual(data, {
+      titles: [
+        summary,
+        // A name is repeated only when the account's language has its own.
+        { ...summary, localizedName: "Beispielspiel" },
+        { titleId: "CUSA00002_00", name: "Bare", category: "unknown" },
+      ],
+      nextOffset: 3,
+      previousOffset: 0,
+      totalItemCount: 9,
+    });
+  } finally {
+    await tool.close();
+  }
+});
+
+test("trophy-titles tool leaves out icon urls and keeps the rest", async () => {
+  const title = {
+    npServiceName: "trophy2",
+    npCommunicationId: "NPWR00001_00",
+    trophyTitleName: "Example Game",
+    trophyTitlePlatform: "PS5",
+    hasTrophyGroups: false,
+    definedTrophies: { bronze: 10, silver: 5, gold: 2, platinum: 1 },
+    progress: 40,
+    earnedTrophies: { bronze: 6, silver: 1, gold: 0, platinum: 0 },
+    hiddenFlag: false,
+    lastUpdatedDateTime: "2026-12-01T10:00:00Z",
+  };
+  const psn = {
+    resolveAccountId: async (user: string) => user,
+    getTrophyTitles: async () => ({
+      trophyTitles: [
+        {
+          ...title,
+          trophyTitleIconUrl: "https://example.test/icon.png",
+          platinumTrophyIconUrl: "https://example.test/platinum.png",
+        },
+      ],
+      nextOffset: 1,
+      totalItemCount: 2,
+    }),
+  } as unknown as PsnApi;
+  const tool = await serveTool(psn, "psn_get_trophy_titles");
+
+  try {
+    const { data } = await tool.call({});
+    assert.deepEqual(data, {
+      trophyTitles: [title],
+      nextOffset: 1,
+      totalItemCount: 2,
+    });
+  } finally {
+    await tool.close();
+  }
+});
+
+test("tool results are JSON without whitespace between values", async () => {
+  const psn = {
+    resolveAccountId: async (user: string) => user,
+    getTrophySummary: async () => ({
+      accountId: "42",
+      trophyLevel: 300,
+      earnedTrophies: { bronze: 1, silver: 2, gold: 3, platinum: 4 },
+    }),
+  } as unknown as PsnApi;
+  const tool = await serveTool(psn, "psn_get_trophy_summary");
+
+  try {
+    const { text } = await tool.call({});
+    assert.equal(
+      text,
+      '{"accountId":"42","trophyLevel":300,' +
+        '"earnedTrophies":{"bronze":1,"silver":2,"gold":3,"platinum":4}}',
+    );
+  } finally {
+    await tool.close();
+  }
+});
+
 test("recent-trophies tool looks at the authenticated account's last 7 days by default and validates inputs", async () => {
   const calls: Array<[string, number]> = [];
   const psn = {

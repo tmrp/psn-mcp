@@ -858,6 +858,28 @@ function withoutUndefined<T extends object>(value: T): T {
   ) as T;
 }
 
+/**
+ * A play history entry without the bulk PSN sends with it. Its store artwork,
+ * given twice, and its name in every language are over 90% of an entry.
+ */
+function playedGameSummary({ concept, ...game }: PlayedGame) {
+  return withoutUndefined({
+    titleId: game.titleId,
+    name: game.name,
+    localizedName:
+      game.localizedName === game.name ? undefined : game.localizedName,
+    category: game.category,
+    service: game.service,
+    conceptId: concept?.id,
+    genres: concept?.genres,
+    imageUrl: game.imageUrl,
+    playCount: game.playCount,
+    playDuration: game.playDuration,
+    firstPlayedDateTime: game.firstPlayedDateTime,
+    lastPlayedDateTime: game.lastPlayedDateTime,
+  });
+}
+
 /** The ids the trophy tools take for a trophy set, with the user's progress. */
 function trophySetSummary(set: TrophyTitle | GameTrophyTitle) {
   return withoutUndefined({
@@ -1432,7 +1454,8 @@ const READS_PSN = { readOnlyHint: true, openWorldHint: true } as const;
 
 function jsonResult(data: unknown) {
   return {
-    content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }],
+    // Not indented: a model reads it as well without, and pays for whitespace.
+    content: [{ type: "text" as const, text: JSON.stringify(data) }],
   };
 }
 
@@ -1780,9 +1803,21 @@ export function registerTools(
           .describe("Pagination offset."),
       }),
     },
-    handle(async ({ user, limit, offset }) =>
-      psn.getTrophyTitles(await psn.resolveAccountId(user), limit, offset),
-    ),
+    handle(async ({ user, limit, offset }) => {
+      const page = await psn.getTrophyTitles(
+        await psn.resolveAccountId(user),
+        limit,
+        offset,
+      );
+      return {
+        ...page,
+        // The two icon urls would be half of the list.
+        trophyTitles: (page.trophyTitles ?? []).map(
+          ({ trophyTitleIconUrl: _, platinumTrophyIconUrl: __, ...title }) =>
+            title,
+        ),
+      };
+    }),
   );
 
   server.registerTool(
@@ -2007,8 +2042,9 @@ export function registerTools(
       title: "Get played games",
       annotations: READS_PSN,
       description:
-        "List the PS4/PS5 games a user has played, with play counts, first/last " +
-        "played dates, and total play duration. Subject to the user's privacy settings.",
+        "List the PS4/PS5 games a user has played, most recently played first, " +
+        "with play counts, first/last played dates, total play duration, and " +
+        "genres. Subject to the user's privacy settings.",
       inputSchema: z.object({
         user: userParam.default("me"),
         limit: z
@@ -2026,9 +2062,14 @@ export function registerTools(
           .describe("Pagination offset."),
       }),
     },
-    handle(async ({ user, limit, offset }) =>
-      psn.getPlayedGames(await psn.resolveAccountId(user), limit, offset),
-    ),
+    handle(async ({ user, limit, offset }) => {
+      const page = await psn.getPlayedGames(
+        await psn.resolveAccountId(user),
+        limit,
+        offset,
+      );
+      return { ...page, titles: (page.titles ?? []).map(playedGameSummary) };
+    }),
   );
 
   server.registerTool(

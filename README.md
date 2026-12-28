@@ -208,6 +208,13 @@ matched by exact title ID, keeping PS4/PS5 versions separate. Missing fields mea
 data was available, not zero time played. If the lookup fails, the library
 still returns with a `playTimeError` explaining why play time is unavailable.
 
+`psn_get_played_games` lists a play history, most recently played first. Each
+game has its `titleId`, `playCount`, `playDuration`, first and last played
+dates, `genres`, one image, and a `conceptId`, which a game's PS4 and PS5
+versions share. The rest of the store artwork and the game's name in other
+languages, which PSN sends with every entry, are left out to keep the list
+small; `localizedName` is there only when it differs from `name`.
+
 For PS5 titles pass `npServiceName: "trophy2"`; for PS4 and earlier use
 `"trophy"`. `psn_find_game` and `psn_get_trophy_titles` report the right value
 per game.

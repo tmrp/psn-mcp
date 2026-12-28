@@ -79,6 +79,7 @@ export interface TrophyTitle {
   trophyTitleName: string;
   trophyTitleDetail?: string;
   trophyTitleIconUrl?: string;
+  platinumTrophyIconUrl?: string;
   trophyTitlePlatform: string;
   hasTrophyGroups: boolean;
   definedTrophies: TrophyCounts;
@@ -161,6 +162,8 @@ export interface PlayedGame {
   localizedName?: string;
   imageUrl?: string;
   category: string;
+  /** How the account has the game, such as "none(purchased)" or "ps_plus". */
+  service?: string;
   playCount?: number;
   firstPlayedDateTime?: string;
   lastPlayedDateTime?: string;
@@ -169,7 +172,12 @@ export interface PlayedGame {
    * The game this title belongs to. `titleIds` lists every title sold as part
    * of it: its PS4 and PS5 versions, regional releases, editions, and demos.
    */
-  concept?: { id?: number; name?: string; titleIds?: string[] };
+  concept?: {
+    id?: number;
+    name?: string;
+    titleIds?: string[];
+    genres?: string[];
+  };
 }
 
 export interface PlayedGamesResponse {
