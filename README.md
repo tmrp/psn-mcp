@@ -37,6 +37,7 @@ PlayStation mobile app does and talks directly to Sony's mobile and web APIs.
 - 🥇 **Closest platinums** — which platinums you are nearest to across all your games, and how rare what's left is, in one call
 - 🤝 **Trophy comparison** — which trophies each of two players has in a game that the other lacks
 - ⏱️ **Play history** — PS4/PS5 games with play counts and total durations
+- 🎮 **Shared games** — compare your play time with a friend's across games you've both played
 - 🔎 **Game lookup** — find a game by name and get its ids, play time, and trophy progress, in one call
 - 🎮 **Purchased library** — digital PS4/PS5 games, including unplayed titles, with artwork and license metadata
 - 🗂️ **Backlog** — the games you own and have never played, newest or best rated first
@@ -128,6 +129,7 @@ tools start failing with an auth error, run the login flow again.
 | `psn_get_closest_platinums` | Platinums a user is closest to, with what is left and how rare it is |
 | `psn_compare_trophies`      | Trophies each of two users has in a game that the other lacks        |
 | `psn_get_played_games`      | Played PS4/PS5 games with play time, latest or most played first     |
+| `psn_get_shared_games`      | Games two players have both played, with each player's play time     |
 | `psn_get_purchased_games`   | Your digital PS4/PS5 library with artwork and entitlement metadata   |
 | `psn_get_backlog`           | Games you own but have never played, newest or best rated first      |
 | `psn_get_wishlist`          | Your store wishlist with current prices and what is on sale          |
@@ -222,6 +224,22 @@ and `offset` then page through the ranking. PSN also times each version of a
 game separately, such as its PS4 and PS5 releases. Here they count as one game:
 its play time and play count are the totals, and `versions` lists each one's
 share.
+
+`psn_get_shared_games` compares two players' full play histories. Pass
+`otherUser` as a PSN online id or account id. `user` defaults to `"me"`.
+Each game shows both players' play time, last play date, and `versions` with
+each title id and platform category. Games match by `conceptId` across versions
+or by exact `titleId` when PSN leaves out the concept. Both histories must be
+visible to you. A match alone can't tell you whether you played together,
+still own the game, or can play it online.
+
+The default `sortBy: "recent"` uses the earlier of the two last play dates,
+so games both players played recently come first. Set
+`sortBy: "combinedPlayTime"` for the longest total play time across both
+players. If PSN omits a version's play time, the affected player's total and
+`combinedPlayDuration` are omitted. Games missing the value used for sorting
+come last. `sharedCount` covers all matches, `limit` caps the list (25 by
+default, up to 500), and `truncated` tells you if any were left out.
 
 For PS5 titles pass `npServiceName: "trophy2"`; for PS4 and earlier use
 `"trophy"`. `psn_find_game` and `psn_get_trophy_titles` report the right value
@@ -390,6 +408,11 @@ friend as `otherUser`; `earnedOnlyByOtherUser` is the answer.
 
 Calls `psn_get_played_games` with `sortBy: "playTime"` and `limit: 10`.
 
+> _"Which five games have Alex and I spent the most time on between us?"_
+
+Calls `psn_get_shared_games` with `otherUser: "Alex"`,
+`sortBy: "combinedPlayTime"`, and `limit: 5`.
+
 > _"How long have I played Elden Ring, and how far am I through its trophies?"_
 
 Calls `psn_find_game` with `query: "elden ring"`, which returns the game's play
@@ -442,7 +465,12 @@ Calls `psn_search_store` with `query: "Elden Ring"`, then
 src/
   index.ts        Entry point: stdio MCP server wiring
   server.ts       MCP server factory and protocol-version settings
-  tools.ts        MCP tool definitions (zod schemas -> PSN API calls)
+  tools/          MCP tool schemas, handlers, and registration by domain
+    index.ts      Registers each group in the order clients see it
+    common.ts     Shared parameters, annotations, and result handling
+    players.ts    Resolves two distinct accounts for comparisons
+    library.ts    Game name matching and purchase summaries
+    trophies/     Trophy lists, progress, comparisons, recent trophies, and platinums
   psn/
     auth.ts       NPSSO -> OAuth code -> access token exchange, auto-refresh
     http.ts       Authenticated JSON client for Sony's mobile and web APIs
@@ -451,6 +479,11 @@ src/
     store.ts      Public store catalog: deals, search, prices, star ratings
     types.ts      PSN API response types
 ```
+
+Each tool's description, Zod schema, and handler live together. Related tools
+share a module, such as `play-history.ts` for played and shared games. The
+unit tests in `src/__tests__/` follow the same grouping. `protocol.test.ts`
+checks the tools through the MCP server.
 
 The store module needs no authentication and reads the public store the way
 its own pages do. Deals and search come from the store's GraphQL API, which
