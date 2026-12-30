@@ -465,7 +465,12 @@ Calls `psn_search_store` with `query: "Elden Ring"`, then
 src/
   index.ts        Entry point: stdio MCP server wiring
   server.ts       MCP server factory and protocol-version settings
-  tools.ts        MCP tool definitions (zod schemas -> PSN API calls)
+  tools/          MCP tool schemas, handlers, and registration by domain
+    index.ts      Registers each group in the order clients see it
+    common.ts     Shared parameters, annotations, and result handling
+    players.ts    Resolves two distinct accounts for comparisons
+    library.ts    Game name matching and purchase summaries
+    trophies/     Trophy lists, progress, comparisons, recent trophies, and platinums
   psn/
     auth.ts       NPSSO -> OAuth code -> access token exchange, auto-refresh
     http.ts       Authenticated JSON client for Sony's mobile and web APIs
@@ -474,6 +479,11 @@ src/
     store.ts      Public store catalog: deals, search, prices, star ratings
     types.ts      PSN API response types
 ```
+
+Each tool's description, Zod schema, and handler live together. Related tools
+share a module, such as `play-history.ts` for played and shared games. The
+unit tests in `src/__tests__/` follow the same grouping. `protocol.test.ts`
+checks the tools through the MCP server.
 
 The store module needs no authentication and reads the public store the way
 its own pages do. Deals and search come from the store's GraphQL API, which

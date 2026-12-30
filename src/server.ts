@@ -2,7 +2,7 @@ import { McpServer } from "@modelcontextprotocol/server";
 import type { TokenManager } from "./psn/auth.js";
 import type { PsnApi } from "./psn/api.js";
 import type { PsnStore } from "./psn/store.js";
-import { registerTools } from "./tools.js";
+import { registerTools } from "./tools/index.js";
 
 /**
  * What the server tells a model about itself when a client connects. Clients
