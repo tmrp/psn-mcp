@@ -8,6 +8,7 @@ import {
   getFriendsPresence,
   getMostPlayedGames,
   getRecentTrophies,
+  getSharedGames,
   getTrophyProgress,
   getWishlist,
   resolveFriendProfiles,
@@ -1704,6 +1705,201 @@ test("getMostPlayedGames pages through the ranking", async () => {
   assert.equal("nextOffset" in last, false);
   assert.deepEqual(titleIds(beyond), []);
   assert.equal("nextOffset" in beyond, false);
+});
+
+// ---- Shared games ---------------------------------------------------------
+
+function sharedGamesStub(mine: PlayedGame[], theirs: PlayedGame[]) {
+  return {
+    resolveAccountId: async (user: string) => (user === "Friend" ? "2" : user),
+    getOwnAccountId: async () => "1",
+    getAllPlayedGames: async (id: string) => {
+      if (id === "me") return mine;
+      if (id === "2") return theirs;
+      throw new Error(`Unexpected account ${id}`);
+    },
+  };
+}
+
+const recentShared = { sortBy: "recent", limit: 25 } as const;
+
+test("getSharedGames compares only games both played, adding up each player's versions", async () => {
+  const concept = { id: 7 };
+  const psn = sharedGamesStub(
+    [
+      playedFor("PS5", "PT1H50M", {
+        name: "Example",
+        concept,
+        lastPlayedDateTime: "2026-12-01T10:00:00Z",
+      }),
+      playedFor("PS4", "PT3H15M", {
+        name: "Example",
+        concept,
+        category: "ps4_game",
+        lastPlayedDateTime: "2020-01-01T10:00:00Z",
+      }),
+      playedFor("ONLY_ME", "PT20H"),
+    ],
+    [
+      playedFor("OTHER_REGION", "PT10H", {
+        name: "Example Deluxe",
+        concept,
+        lastPlayedDateTime: "2026-11-02T10:00:00Z",
+      }),
+      playedFor("ONLY_FRIEND", "PT5H"),
+    ],
+  );
+
+  assert.deepEqual(await getSharedGames(psn, "me", "Friend", recentShared), {
+    user: "me",
+    otherUser: "Friend",
+    sortBy: "recent",
+    sharedCount: 1,
+    truncated: false,
+    games: [
+      {
+        name: "Example",
+        conceptId: 7,
+        combinedPlayDuration: "PT15H5M",
+        user: {
+          playDuration: "PT5H5M",
+          lastPlayedDateTime: "2026-12-01T10:00:00Z",
+          versions: [
+            { titleId: "PS5", category: "ps5_native_game" },
+            { titleId: "PS4", category: "ps4_game" },
+          ],
+        },
+        otherUser: {
+          playDuration: "PT10H",
+          lastPlayedDateTime: "2026-11-02T10:00:00Z",
+          versions: [{ titleId: "OTHER_REGION", category: "ps5_native_game" }],
+        },
+      },
+    ],
+  });
+});
+
+test("getSharedGames ranks by the earlier of the two last plays, leaving missing dates last", async () => {
+  const playedOn = (id: string, day: string) =>
+    playedFor(id, "PT1H", { lastPlayedDateTime: `2026-12-${day}T08:00:00Z` });
+  const psn = sharedGamesStub(
+    [
+      playedOn("A", "30"),
+      playedOn("B", "29"),
+      playedOn("C", "28"),
+      playedOn("D", "18"),
+    ],
+    [
+      playedOn("D", "30"),
+      playedOn("C", "24"),
+      playedOn("B", "01"),
+      playedFor("A", "PT1H"),
+    ],
+  );
+
+  for (const [user, otherUser] of [
+    ["me", "Friend"],
+    ["Friend", "me"],
+  ]) {
+    const result = await getSharedGames(psn, user, otherUser, recentShared);
+    assert.deepEqual(
+      result.games.map((game) => game.name),
+      ["Game C", "Game D", "Game B", "Game A"],
+    );
+  }
+});
+
+test("getSharedGames ranks by both players' total time before limiting the list", async () => {
+  const psn = sharedGamesStub(
+    [
+      playedFor("A", "P1D"),
+      playedFor("B4", "PT10H", { concept: { id: 8 } }),
+      playedFor("B5", "PT30M", { concept: { id: 8 } }),
+    ],
+    [
+      playedFor("A", "PT1H"),
+      playedFor("B5", "PT14H31M", { concept: { id: 8 } }),
+    ],
+  );
+  const result = await getSharedGames(psn, "me", "Friend", {
+    sortBy: "combinedPlayTime",
+    limit: 1,
+  });
+  assert.equal(result.sharedCount, 2);
+  assert.equal(result.truncated, true);
+  assert.equal(result.games.length, 1);
+  assert.equal(result.games[0].conceptId, 8);
+  assert.equal(result.games[0].combinedPlayDuration, "PT25H1M");
+});
+
+test("getSharedGames leaves unknown times out of the results and ranks incomplete totals last", async () => {
+  const psn = sharedGamesStub(
+    [
+      playedFor("A", "PT100H"),
+      playedFor("B4", "PT2H", { concept: { id: 8 } }),
+      playedFor("B5", undefined, { concept: { id: 8 } }),
+      playedFor("C", "PT0S"),
+    ],
+    [
+      playedFor("A", undefined),
+      playedFor("B5", "PT1H", { concept: { id: 8 } }),
+      playedFor("C", "PT0S"),
+    ],
+  );
+  const { games } = await getSharedGames(psn, "me", "Friend", {
+    sortBy: "combinedPlayTime",
+    limit: 25,
+  });
+  assert.equal(games[0].combinedPlayDuration, "PT0S");
+  assert.equal(games[1].user.playDuration, "PT100H");
+  assert.equal("playDuration" in games[1].otherUser, false);
+  assert.equal("playDuration" in games[2].user, false);
+  for (const game of games.slice(1)) {
+    assert.equal("combinedPlayDuration" in game, false);
+    assert.equal("lastPlayedDateTime" in game.user, false);
+  }
+});
+
+test("getSharedGames matches exact title ids when either history lacks a concept, never names alone", async () => {
+  const psn = sharedGamesStub(
+    [
+      playedFor("A", "PT1H"),
+      playedFor("B", "PT2H"),
+      playedFor("X", "PT3H", { name: "Same" }),
+    ],
+    [
+      playedFor("A", "PT1H"),
+      playedFor("B", "PT2H", { concept: { id: 8 } }),
+      playedFor("B5", "PT3H", { concept: { id: 8 } }),
+      playedFor("Y", "PT4H", { name: "Same" }),
+    ],
+  );
+  for (const [user, otherUser] of [
+    ["me", "Friend"],
+    ["Friend", "me"],
+  ]) {
+    const result = await getSharedGames(psn, user, otherUser, recentShared);
+    assert.deepEqual(
+      result.games.map((game) => [game.conceptId, game.combinedPlayDuration]),
+      [
+        [undefined, "PT2H"],
+        [8, "PT7H"],
+      ],
+    );
+  }
+});
+
+test("getSharedGames rejects two references to the same account", async () => {
+  const psn = sharedGamesStub([], []);
+  for (const [user, otherUser] of [
+    ["me", "1"],
+    ["2", "Friend"],
+  ]) {
+    await assert.rejects(
+      getSharedGames(psn, user, otherUser, recentShared),
+      /same account/,
+    );
+  }
 });
 
 // ---- Closest platinums ----------------------------------------------------

@@ -366,6 +366,23 @@ async function isSameAccount(
   return ownAccountId === (accountId === "me" ? otherAccountId : accountId);
 }
 
+async function resolvePlayers(
+  psn: Pick<PsnApi, "resolveAccountId" | "getOwnAccountId">,
+  user: string,
+  otherUser: string,
+) {
+  const [accountId, otherAccountId] = await Promise.all([
+    psn.resolveAccountId(user),
+    psn.resolveAccountId(otherUser),
+  ]);
+  if (await isSameAccount(psn, accountId, otherAccountId)) {
+    throw new Error(
+      "user and otherUser are the same account. Pass two different players.",
+    );
+  }
+  return { accountId, otherAccountId };
+}
+
 /**
  * Two users' trophies in one game: the trophies each has earned that the
  * other has not, most commonly earned first, with each user's earned counts
@@ -378,15 +395,11 @@ export async function compareTrophies(
   options: CompareTrophiesOptions,
 ) {
   const game = gameReference(options);
-  const [accountId, otherAccountId] = await Promise.all([
-    psn.resolveAccountId(user),
-    psn.resolveAccountId(otherUser),
-  ]);
-  if (await isSameAccount(psn, accountId, otherAccountId)) {
-    throw new Error(
-      "user and otherUser are the same account. Pass two different players.",
-    );
-  }
+  const { accountId, otherAccountId } = await resolvePlayers(
+    psn,
+    user,
+    otherUser,
+  );
   const { npCommunicationId, npServiceName } =
     game.trophySet ??
     (await trophySetForGame(psn, [accountId, otherAccountId], game.titleId));
@@ -905,6 +918,19 @@ function toPlayDuration(totalSeconds: number): string {
   return `PT${written.join("") || "0S"}`;
 }
 
+function totalPlaySeconds(versions: readonly PlayedGame[]) {
+  return versions.reduce((sum, v) => sum + playSeconds(v), 0);
+}
+
+/** PSN writes every date in one format, in UTC, so they sort as text. */
+function lastPlayed(versions: readonly PlayedGame[]) {
+  return versions
+    .map((v) => v.lastPlayedDateTime)
+    .filter((date) => date !== undefined)
+    .sort()
+    .at(-1);
+}
+
 /**
  * One game from its versions in a play history, the longest played first. With
  * several, that one stands for the game, and the play times are for all.
@@ -916,17 +942,15 @@ function combinedGameSummary(versions: readonly PlayedGame[]) {
   const reported = <T>(values: Array<T | undefined>) =>
     values.filter((value) => value !== undefined);
   const counts = reported(versions.map((v) => v.playCount));
-  // PSN writes every date in one format, in UTC, so they sort as text.
   const first = reported(versions.map((v) => v.firstPlayedDateTime)).sort();
-  const last = reported(versions.map((v) => v.lastPlayedDateTime)).sort();
   return withoutUndefined({
     ...longest,
     playCount: counts.length ? counts.reduce((a, b) => a + b) : undefined,
     playDuration: versions.some((v) => v.playDuration)
-      ? toPlayDuration(versions.reduce((sum, v) => sum + playSeconds(v), 0))
+      ? toPlayDuration(totalPlaySeconds(versions))
       : undefined,
     firstPlayedDateTime: first[0],
-    lastPlayedDateTime: last.at(-1),
+    lastPlayedDateTime: lastPlayed(versions),
     versions: versions.map((v) =>
       withoutUndefined({
         titleId: v.titleId,
@@ -938,12 +962,25 @@ function combinedGameSummary(versions: readonly PlayedGame[]) {
   });
 }
 
+/** PSN times a game's versions separately, such as its PS4 and PS5 releases. */
+function groupPlayedGames(
+  entries: readonly PlayedGame[],
+  conceptByTitle?: ReadonlyMap<string, number>,
+) {
+  const games = new Map<number | string, PlayedGame[]>();
+  for (const entry of entries) {
+    const key =
+      entry.concept?.id ?? conceptByTitle?.get(entry.titleId) ?? entry.titleId;
+    const versions = games.get(key);
+    if (versions) versions.push(entry);
+    else games.set(key, [entry]);
+  }
+  return games;
+}
+
 /**
  * The games a user has played the longest. PSN lists a play history only by
  * when each game was last played, so this reads all of it.
- *
- * PSN times a game's versions separately, such as its PS4 and PS5 releases.
- * They are added up, or a game played on both would rank too low.
  */
 export async function getMostPlayedGames(
   psn: Pick<PsnApi, "resolveAccountId" | "getAllPlayedGames">,
@@ -951,15 +988,11 @@ export async function getMostPlayedGames(
   { limit, offset }: { limit: number; offset: number },
 ) {
   const entries = await psn.getAllPlayedGames(await psn.resolveAccountId(user));
-  const games = new Map<number | string, PlayedGame[]>();
-  for (const entry of entries) {
-    const key = entry.concept?.id ?? entry.titleId;
-    games.set(key, [...(games.get(key) ?? []), entry]);
-  }
+  const games = groupPlayedGames(entries);
   const ranked = [...games.values()]
     .map((versions) => ({
       versions: versions.sort((a, b) => playSeconds(b) - playSeconds(a)),
-      seconds: versions.reduce((sum, v) => sum + playSeconds(v), 0),
+      seconds: totalPlaySeconds(versions),
     }))
     .sort((a, b) => b.seconds - a.seconds);
 
@@ -970,6 +1003,104 @@ export async function getMostPlayedGames(
       .map(({ versions }) => combinedGameSummary(versions)),
     ...(end < ranked.length ? { nextOffset: end } : {}),
     totalItemCount: ranked.length,
+  };
+}
+
+export interface SharedGamesOptions {
+  sortBy: "recent" | "combinedPlayTime";
+  limit: number;
+}
+
+function sharedGamePlayer(versions: readonly PlayedGame[]) {
+  // Comparing a partial time with a complete one could give the wrong winner.
+  const seconds = versions.every((v) => v.playDuration)
+    ? totalPlaySeconds(versions)
+    : undefined;
+  return {
+    seconds,
+    player: withoutUndefined({
+      playDuration: seconds === undefined ? undefined : toPlayDuration(seconds),
+      lastPlayedDateTime: lastPlayed(versions),
+      versions: versions.map(({ titleId, category }) => ({
+        titleId,
+        category,
+      })),
+    }),
+  };
+}
+
+/** Games in both players' play histories, once per game across versions. */
+export async function getSharedGames(
+  psn: Pick<
+    PsnApi,
+    "resolveAccountId" | "getOwnAccountId" | "getAllPlayedGames"
+  >,
+  user: string,
+  otherUser: string,
+  { sortBy, limit }: SharedGamesOptions,
+) {
+  const { accountId, otherAccountId } = await resolvePlayers(
+    psn,
+    user,
+    otherUser,
+  );
+  const history = async (id: string, player: string) => {
+    try {
+      return await psn.getAllPlayedGames(id);
+    } catch (error) {
+      if (!isAccountSpecificError(error)) throw error;
+      throw new Error(unavailable(`Play history for "${player}"`, error));
+    }
+  };
+  // Check the other player first so a private history stops the lookup
+  // before we start paging through our own.
+  const otherEntries = await history(otherAccountId, otherUser);
+  const entries = await history(accountId, user);
+  // An exact title id can fill in a concept missing from one history.
+  const conceptByTitle = new Map<string, number>();
+  for (const { titleId, concept } of [...entries, ...otherEntries]) {
+    if (concept?.id !== undefined) conceptByTitle.set(titleId, concept.id);
+  }
+  const games = groupPlayedGames(entries, conceptByTitle);
+  const otherGames = groupPlayedGames(otherEntries, conceptByTitle);
+  const shared = [];
+  for (const [key, versions] of games) {
+    const otherVersions = otherGames.get(key);
+    if (!otherVersions) continue;
+    const first = sharedGamePlayer(versions);
+    const second = sharedGamePlayer(otherVersions);
+    const seconds =
+      first.seconds !== undefined && second.seconds !== undefined
+        ? first.seconds + second.seconds
+        : undefined;
+    const game = withoutUndefined({
+      name: versions[0].name,
+      conceptId: typeof key === "number" ? key : undefined,
+      combinedPlayDuration:
+        seconds === undefined ? undefined : toPlayDuration(seconds),
+      user: first.player,
+      otherUser: second.player,
+    });
+    // Both players have played since the earlier date. One recent play
+    // alone should not put a game the other player left years ago first.
+    const recent = Math.min(
+      timestamp(game.user.lastPlayedDateTime),
+      timestamp(game.otherUser.lastPlayedDateTime),
+    );
+    shared.push({ game, recent, seconds });
+  }
+  shared.sort((a, b) =>
+    sortBy === "combinedPlayTime"
+      ? (b.seconds ?? -1) - (a.seconds ?? -1) || b.recent - a.recent
+      : b.recent - a.recent,
+  );
+  return {
+    user,
+    otherUser,
+    sortBy,
+    sharedCount: shared.length,
+    games: shared.slice(0, limit).map(({ game }) => game),
+    truncated: shared.length > limit,
   };
 }
 
@@ -2177,6 +2308,42 @@ export function registerTools(
       );
       return { ...page, titles: (page.titles ?? []).map(playedGameSummary) };
     }),
+  );
+
+  server.registerTool(
+    "psn_get_shared_games",
+    {
+      title: "Get games two players have both played",
+      annotations: READS_PSN,
+      description:
+        "Compare two players' full play histories in one call. Each shared " +
+        "game lists each player's play time, platform versions, and last " +
+        "play date. PS4 and PS5 versions count as one game when PSN links " +
+        "them. Both histories must be visible to you. Shared games do not " +
+        "imply current ownership, multiplayer support, or playing together.",
+      inputSchema: z.object({
+        user: userParam.trim().min(1).default("me"),
+        otherUser: userParam.trim().min(1),
+        sortBy: z
+          .enum(["recent", "combinedPlayTime"])
+          .default("recent")
+          .describe(
+            "recent ranks by the earlier of the players' last play dates, " +
+              "newest first. combinedPlayTime ranks by the sum of their " +
+              "play times, longest first. Missing values come last.",
+          ),
+        limit: z
+          .number()
+          .int()
+          .min(1)
+          .max(500)
+          .default(25)
+          .describe("Max games to return. sharedCount covers all matches."),
+      }),
+    },
+    handle(({ user, otherUser, ...options }) =>
+      getSharedGames(psn, user, otherUser, options),
+    ),
   );
 
   server.registerTool(
