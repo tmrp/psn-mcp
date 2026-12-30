@@ -11,6 +11,7 @@ import {
 import { serveStdio } from "@modelcontextprotocol/server/stdio";
 import type { PsnApi } from "../psn/api.js";
 import { TokenManager } from "../psn/auth.js";
+import { PsnApiError } from "../psn/http.js";
 import { PsnStore } from "../psn/store.js";
 import { createPsnMcpServer, SERVER_INSTRUCTIONS } from "../server.js";
 
@@ -34,6 +35,7 @@ const EXPECTED_TOOLS = [
   "psn_get_closest_platinums",
   "psn_compare_trophies",
   "psn_get_played_games",
+  "psn_get_shared_games",
   "psn_get_purchased_games",
   "psn_get_backlog",
   "psn_get_wishlist",
@@ -926,6 +928,94 @@ test("played-games tool ranks by play time only when asked", async () => {
     assert.equal(data.nextOffset, 2);
     assert.equal((await tool.call({ sortBy: "name" })).isError, true);
     assert.deepEqual(calls, ["page for me", "all for Some_Player"]);
+  } finally {
+    await tool.close();
+  }
+});
+
+test("shared-games tool defaults to my 25 most recent matches and validates inputs", async () => {
+  const accounts: string[] = [];
+  const psn = {
+    resolveAccountId: async (user: string) => user,
+    getOwnAccountId: async () => "1",
+    getAllPlayedGames: async (id: string) => {
+      accounts.push(id);
+      return Array.from({ length: 26 }, (_, i) => ({
+        titleId: `T${i}`,
+        name: `Game ${i}`,
+        category: "ps5_native_game",
+        playDuration: `PT${i + 1}H`,
+        lastPlayedDateTime: new Date(Date.UTC(2026, 11, 26 - i)).toISOString(),
+      }));
+    },
+  } as unknown as PsnApi;
+  const tool = await serveTool(psn, "psn_get_shared_games");
+  try {
+    const { data } = await tool.call({ otherUser: "Friend" });
+    assert.equal(data.user, "me");
+    assert.equal(data.otherUser, "Friend");
+    assert.equal(data.sortBy, "recent");
+    assert.equal(data.sharedCount, 26);
+    assert.equal(data.games.length, 25);
+    assert.equal(data.games[0].name, "Game 0");
+    assert.equal(data.truncated, true);
+
+    const longest = await tool.call({
+      user: "Player",
+      otherUser: "42",
+      sortBy: "combinedPlayTime",
+      limit: 1,
+    });
+    assert.equal(longest.data.games.length, 1);
+    assert.equal(longest.data.games[0].name, "Game 25");
+    assert.deepEqual(accounts.sort(), ["42", "Friend", "Player", "me"]);
+
+    for (const invalid of [
+      {},
+      { otherUser: 2 },
+      { otherUser: " " },
+      { otherUser: "Friend", user: 1 },
+      { otherUser: "Friend", sortBy: "playTime" },
+      { otherUser: "Friend", limit: 0 },
+      { otherUser: "Friend", limit: 1.5 },
+      { otherUser: "Friend", limit: 501 },
+    ]) {
+      assert.equal(
+        (await tool.call(invalid)).isError,
+        true,
+        JSON.stringify(invalid),
+      );
+    }
+    assert.equal(accounts.length, 4, "invalid input must not call PSN");
+  } finally {
+    await tool.close();
+  }
+});
+
+test("shared-games tool distinguishes a private history from no shared games", async () => {
+  const psn = {
+    resolveAccountId: async (user: string) => user,
+    getOwnAccountId: async () => "1",
+    getAllPlayedGames: async (id: string) => {
+      if (id === "Private") throw new PsnApiError("HTTP 403: Forbidden", 403);
+      return [{ titleId: id, name: "Same", category: "ps4_game" }];
+    },
+  } as unknown as PsnApi;
+  const tool = await serveTool(psn, "psn_get_shared_games");
+  try {
+    const { data } = await tool.call({ otherUser: "Friend" });
+    assert.equal(data.sharedCount, 0);
+    assert.deepEqual(data.games, []);
+    assert.equal(data.truncated, false);
+
+    for (const args of [
+      { otherUser: "Private" },
+      { user: "Private", otherUser: "Friend" },
+    ]) {
+      const error = await tool.call(args);
+      assert.equal(error.isError, true);
+      assert.match(error.text, /Private.*HTTP 403/);
+    }
   } finally {
     await tool.close();
   }
